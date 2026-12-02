@@ -9,9 +9,12 @@ evidence grounding, or retries — those belong to the classification pipeline.
 
 Providers:
     FakeProvider  — deterministic, in-memory, for tests
-    OllamaProvider — local inference via Ollama's /api/generate endpoint
+    GeminiProvider — cloud inference via Google Generative AI API
+    AnthropicProvider — cloud inference via Anthropic API
+    OpenAIProvider — cloud inference via OpenAI API
 """
 
+import os
 from ..config import ProviderConfig
 from .base import (
     LLMConnectionError,
@@ -22,7 +25,9 @@ from .base import (
     LLMTimeoutError,
 )
 from .fake import FakeProvider
-from .ollama import OllamaProvider
+from .gemini import GeminiProvider
+from .anthropic import AnthropicProvider
+from .openai import OpenAIProvider
 
 __all__ = [
     "LLMConnectionError",
@@ -32,7 +37,9 @@ __all__ = [
     "LLMResponseError",
     "LLMTimeoutError",
     "FakeProvider",
-    "OllamaProvider",
+    "GeminiProvider",
+    "AnthropicProvider",
+    "OpenAIProvider",
     "create_provider",
 ]
 
@@ -44,15 +51,30 @@ def create_provider(config: ProviderConfig) -> LLMProvider:
     Raises:
         ValueError: If the configured provider name has no implementation.
     """
-    if config.name == "ollama":
-        return OllamaProvider(
-            base_url=config.base_url,
-            model=config.model,
-            timeout_seconds=config.timeout_seconds,
-        )
     if config.name == "fake":
         return FakeProvider(model=config.model)
+    if config.name == "gemini":
+        return GeminiProvider(
+            model=config.model,
+            base_url=config.base_url,
+            timeout_seconds=config.timeout_seconds,
+            api_key=config.api_key,
+        )
+    if config.name == "anthropic":
+        return AnthropicProvider(
+            model=config.model,
+            base_url=config.base_url,
+            timeout_seconds=config.timeout_seconds,
+            api_key=config.api_key,
+        )
+    if config.name == "openai":
+        return OpenAIProvider(
+            model=config.model,
+            base_url=config.base_url,
+            timeout_seconds=config.timeout_seconds,
+            api_key=config.api_key,
+        )
     raise ValueError(
         f"No implementation for provider {config.name!r}; "
-        f"supported providers: 'ollama', 'fake'"
+        f"supported providers: 'gemini', 'anthropic', 'openai', 'fake'"
     )

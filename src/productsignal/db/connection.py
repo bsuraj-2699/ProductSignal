@@ -32,6 +32,12 @@ _CLASSIFICATION_MIGRATION_COLUMNS = [
     ("error_note", "ALTER TABLE classifications ADD COLUMN error_note TEXT"),
 ]
 
+# Phase 3.2 experiment hypothesis columns. Applied idempotently.
+_EXPERIMENT_MIGRATION_COLUMNS = [
+    ("version_history", "ALTER TABLE experiments ADD COLUMN version_history TEXT"),
+    ("opportunity_brief_id", "ALTER TABLE experiments ADD COLUMN opportunity_brief_id INTEGER"),
+]
+
 _UQ_CLASSIFICATIONS_ACTIVE = "uq_classifications_active"
 
 
@@ -109,6 +115,7 @@ def initialize_database(db_path: Optional[Path] = None) -> None:
         conn.executescript(schema_sql)
         conn.commit()
         _migrate_classification_schema(conn)
+        _migrate_experiment_schema(conn)
 
 
 def _migrate_classification_schema(conn: sqlite3.Connection) -> None:
@@ -180,6 +187,40 @@ def _migrate_classification_schema(conn: sqlite3.Connection) -> None:
         conn.rollback()
         raise RuntimeError(
             f"Classification schema migration failed and was rolled back: {exc}"
+        ) from exc
+
+
+def _migrate_experiment_schema(conn: sqlite3.Connection) -> None:
+    """
+    Bring the experiments schema up to the Phase 3.2 shape, idempotently.
+
+    Adds version_history and opportunity_brief_id columns if they don't exist.
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(experiments)").fetchall()
+        }
+        if not columns:
+            # Table doesn't exist yet (will be created by schema.sql), nothing to migrate
+            conn.commit()
+            return
+
+        for column_name, alter_sql in _EXPERIMENT_MIGRATION_COLUMNS:
+            if column_name not in columns:
+                conn.execute(alter_sql)
+
+        # Add foreign key constraint for opportunity_brief_id if not exists
+        # Note: SQLite doesn't support adding FK constraints after table creation
+        # This is handled by schema.sql for fresh installs
+
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise RuntimeError(
+            f"Experiment schema migration failed and was rolled back: {exc}"
         ) from exc
 
 

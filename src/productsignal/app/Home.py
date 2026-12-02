@@ -4,6 +4,20 @@ ProductSignal - Main Streamlit Application Entry Point.
 AI-Powered Customer Feedback Intelligence & Product Discovery Platform.
 """
 
+# Load environment variables from .env file FIRST, before any other imports
+# Fix PyTorch/OpenMP segfault on macOS (Apple Silicon)
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+# Also limit PyTorch threads
+import torch
+torch.set_num_threads(1)
+
+from dotenv import load_dotenv
+load_dotenv()
+
 import streamlit as st
 from pathlib import Path
 import sys
@@ -34,6 +48,10 @@ def init_session_state():
         st.session_state.active_product = None
     if "repo" not in st.session_state:
         st.session_state.repo = None
+    if "show_create_form" not in st.session_state:
+        st.session_state.show_create_form = False
+    if "confirm_delete" not in st.session_state:
+        st.session_state.confirm_delete = None
 
 
 def initialize_database_once():
@@ -73,12 +91,94 @@ def render_sidebar():
             st.caption(f"Type: {product.product_type} → {product.category}")
             st.caption(f"Vibe: {product.vibe_key}")
 
-            if st.button("🔄 Switch Project", use_container_width=True):
-                st.session_state.active_product = None
-                st.rerun()
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("🔄 Switch Project", use_container_width=True):
+                    st.session_state.active_product = None
+                    st.rerun()
+            with col2:
+                if st.button("🗑️ Delete Project", use_container_width=True, type="secondary"):
+                    if st.session_state.get("confirm_delete") != product.name:
+                        st.session_state.confirm_delete = product.name
+                        st.warning(f"Type '{product.name}' to confirm deletion")
+                        st.rerun()
+                    elif st.session_state.get("confirm_delete") == product.name:
+                        repo = st.session_state.repo
+                        repo.delete_product(product.product_id)
+                        st.session_state.active_product = None
+                        st.session_state.confirm_delete = None
+                        st.success("Project deleted")
+                        st.rerun()
         else:
             st.warning("⚠️ No active project")
             st.caption("Create or select a project in Product Context")
+
+        st.divider()
+
+        # Project Management
+        st.subheader("📁 Project Management")
+        repo = st.session_state.repo
+        if repo:
+            products = repo.list_products()
+            if products:
+                with st.expander("📁 All Projects", expanded=not st.session_state.active_product):
+                    for p in products:
+                        is_active = st.session_state.active_product and st.session_state.active_product.product_id == p.product_id
+                        col1, col2, col3 = st.columns([3, 1, 1])
+                        with col1:
+                            status_badge = "🟢 Active" if is_active else "⚪ Inactive"
+                            st.write(f"{status_badge} **{p.name}** ({p.product_type} → {p.category})")
+                        with col2:
+                            if not is_active:
+                                if st.button("▶️ Activate", key=f"activate_{p.product_id}", use_container_width=True):
+                                    product = st.session_state.repo.set_active_product(p.product_id)
+                                    if product:
+                                        st.session_state.active_product = product
+                                        st.rerun()
+                        with col3:
+                            if not is_active:
+                                if st.button("🗑️ Delete", key=f"delete_{p.product_id}", use_container_width=True, type="secondary"):
+                                    if st.session_state.get(f"confirm_delete_{p.product_id}") != p.name:
+                                        st.session_state[f"confirm_delete_{p.product_id}"] = p.name
+                                        st.warning(f"Type '{p.name}' to confirm")
+                                        st.rerun()
+                                    elif st.session_state.get(f"confirm_delete_{p.product_id}") == p.name:
+                                        repo = st.session_state.repo
+                                        repo.delete_product(p.product_id)
+                                        st.success(f"Deleted {p.name}")
+                                        st.rerun()
+
+        st.divider()
+
+        # Data Management
+        st.subheader("🗄️ Data Management")
+        if st.session_state.active_product:
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("🗑️ Clear All Data", use_container_width=True, type="secondary"):
+                    if st.session_state.get("confirm_clear_data") != "yes":
+                        st.session_state.confirm_clear_data = "yes"
+                        st.warning("⚠️ This will delete ALL feedback, classifications, clusters, and opportunities. Type 'yes' to confirm.")
+                        st.rerun()
+                    elif st.session_state.get("confirm_clear_data") == "yes":
+                        repo = st.session_state.repo
+                        with get_connection() as conn:
+                            conn.execute("DELETE FROM feedback WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM classifications WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM clusters WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM cluster_feedback WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM opportunities WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM opportunity_evidence WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM clusters WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.commit()
+                        st.session_state.confirm_clear_data = None
+                        st.success("✅ All data cleared successfully")
+                        st.rerun()
+            with col2:
+                if st.button("🔄 Force Re-import", use_container_width=True, type="secondary"):
+                    st.session_state.force_reimport = True
+                    st.info("Next import will clear existing data first")
+                    st.rerun()
 
         st.divider()
 
@@ -153,8 +253,9 @@ def render_home_page():
             # Product Context creation is rendered inline below
             pass
         else:
-            st.button("📥 Upload Feedback", disabled=True, use_container_width=True, help="Phase 2: CSV Ingestion")
-            st.button("🔍 Explore Problems", disabled=True, use_container_width=True, help="Phase 2: Problem Clustering")
+            st.page_link("pages/2_Feedback_Ingestion.py", label="📥 Upload Feedback", use_container_width=True)
+            st.page_link("pages/3_AI_Classification.py", label="🤖 AI Classification", use_container_width=True)
+            st.page_link("pages/4_Problem_Clustering.py", label="🔍 Explore Problems", use_container_width=True)
             st.button("📈 View Opportunities", disabled=True, use_container_width=True, help="Phase 2: Opportunity Scoring")
 
     st.divider()
@@ -214,13 +315,21 @@ def render_home_page():
 
 
 def render_product_context_setup():
-    """Render product context creation form (inline for initial setup)."""
+    """Render product context creation form (inline for initial setup or when requested)."""
     st.header("🎯 Product Context Setup")
 
     st.markdown("""
     Before analyzing feedback, define your product context. This activates the appropriate
     **Product Vibe** — the analytical lens that shapes how ProductSignal interprets your feedback.
     """)
+
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        st.markdown("Create a new project to get started.")
+    with col2:
+        if st.button("✖️ Cancel", use_container_width=True):
+            st.session_state.show_create_form = False
+            st.rerun()
 
     with st.form("create_product_form"):
         col1, col2 = st.columns(2)
@@ -280,6 +389,7 @@ def render_product_context_setup():
                     repo.set_active_product(product.product_id)
 
                     st.session_state.active_product = product
+                    st.session_state.show_create_form = False
                     st.success(f"✅ Project '{product.name}' created and activated!")
                     st.rerun()
 
@@ -292,6 +402,10 @@ def main():
     init_session_state()
     initialize_database_once()
     render_sidebar()
+
+    # Ensure repository is available
+    if st.session_state.repo is None:
+        st.session_state.repo = get_repository()
 
     # Route based on active product
     if not st.session_state.active_product:
@@ -308,12 +422,22 @@ def main():
                 format_func=lambda x: product_names[x],
             )
 
-            if st.button("▶️ Activate Project", type="primary"):
-                product = repo.set_active_product(selected_id)
-                if product:
-                    st.session_state.active_product = product
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("▶️ Activate Project", type="primary"):
+                    product = repo.set_active_product(selected_id)
+                    if product:
+                        st.session_state.active_product = product
+                        st.rerun()
+            with col2:
+                if st.button("➕ Create New Project", use_container_width=True):
+                    st.session_state.show_create_form = True
                     st.rerun()
         else:
+            render_product_context_setup()
+        
+        # Show create form if requested
+        if st.session_state.get("show_create_form"):
             render_product_context_setup()
     else:
         render_home_page()

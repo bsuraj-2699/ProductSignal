@@ -6,10 +6,15 @@ Handles loading and validation of Product Vibe configurations from YAML.
 
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, ConfigDict, model_validator
 import yaml
+import os
+from dotenv import load_dotenv
 
 from ._paths import get_default_config_dir
+
+# Load environment variables from .env file
+load_dotenv()
 
 
 class ScoringWeights(BaseModel):
@@ -41,6 +46,7 @@ class ClusteringConfig(BaseModel):
     min_cluster_size: int = Field(default=2, ge=2)
     max_clusters: int = Field(default=50, ge=1)
     representative_selection: str = Field(default="centroid")
+    embedding_model: str = Field(default="all-MiniLM-L6-v2")
 
 
 class ClassificationConfig(BaseModel):
@@ -52,6 +58,115 @@ class ClassificationConfig(BaseModel):
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
 
 
+# Rate limiting defaults per provider/model (requests per minute)
+# Based on publicly documented limits and conservative estimates
+PROVIDER_RATE_LIMITS = {
+    "gemini": {
+        "gemini-3.5-flash": {"rpm": 1000, "rpd": 250000, "tpm": 4000000},
+        "gemini-3.5-flash-lite": {"rpm": 1000, "rpd": 250000, "tpm": 4000000},
+        "gemini-3.5-pro": {"rpm": 100, "rpd": 5000, "tpm": 400000},
+        "gemini-4-argon": {"rpm": 50, "rpd": 2000, "tpm": 200000},
+        "default": {"rpm": 60, "rpd": 1500, "tpm": 200000},
+    },
+    "anthropic": {
+        "claude-3-5-sonnet-20241022": {"rpm": 50, "rpd": 10000, "tpm": 400000},
+        "claude-3-5-haiku-20241022": {"rpm": 50, "rpd": 10000, "tpm": 400000},
+        "claude-3-opus-20240229": {"rpm": 20, "rpd": 5000, "tpm": 200000},
+        "default": {"rpm": 50, "rpd": 10000, "tpm": 400000},
+    },
+    "openai": {
+        "gpt-4o": {"rpm": 500, "rpd": 10000, "tpm": 30000000},
+        "gpt-4o-mini": {"rpm": 500, "rpd": 10000, "tpm": 30000000},
+        "gpt-4-turbo": {"rpm": 500, "rpd": 10000, "tpm": 30000000},
+        "default": {"rpm": 500, "rpd": 10000, "tpm": 30000000},
+    },
+    "fake": {
+        "fake-model": {"rpm": 10000, "rpd": 1000000, "tpm": 10000000},
+        "default": {"rpm": 10000, "rpd": 1000000, "tpm": 10000000},
+    },
+}
+
+
+def get_rate_limits(provider_name: str, model_name: str) -> dict:
+    """
+    Get rate limits for a provider/model combination.
+    
+    Returns dict with: rpm (requests per minute), rpd (requests per day), tpm (tokens per minute)
+    Falls back to provider default, then global default.
+    """
+    provider_limits = PROVIDER_RATE_LIMITS.get(provider_name, {})
+    return provider_limits.get(model_name, provider_limits.get("default", {"rpm": 60, "rpd": 1500, "tpm": 200000}))
+
+
+def calculate_optimal_batch_config(
+    provider_name: str,
+    model_name: str,
+    total_items: int,
+    max_batch_size: int = 50,
+    parallel_workers: int = 4,
+    safety_factor: float = 0.8,
+    rpm: Optional[int] = None,
+    rpd: Optional[int] = None,
+    tpm: Optional[int] = None,
+) -> dict:
+    """
+    Calculate optimal batch size and estimated completion time based on rate limits.
+    
+    Args:
+        provider_name: LLM provider name (gemini, anthropic, openai, fake)
+        model_name: Specific model name
+        total_items: Total number of items to classify
+        max_batch_size: Maximum items per batch request (default 50)
+        parallel_workers: Number of parallel workers (default 4)
+        safety_factor: Safety margin for rate limits (0.8 = 80% of limit)
+        rpm: Optional custom RPM (requests per minute) - overrides provider default
+        rpd: Optional custom RPD (requests per day) - overrides provider default
+        tpm: Optional custom TPM (tokens per minute) - overrides provider default
+    
+    Returns:
+        Dict with recommended batch_size, estimated_batches, estimated_time_minutes, rpm_used
+    """
+    if rpm is not None:
+        limits_rpm = rpm
+    else:
+        limits = get_rate_limits(provider_name, model_name)
+        limits_rpm = limits["rpm"]
+    rpm = limits_rpm
+    
+    # Calculate max requests per minute with safety factor
+    effective_rpm = int(rpm * safety_factor)
+    
+    # With parallel workers, we can make parallel_workers requests simultaneously
+    # But we should not exceed effective_rpm across all workers
+    max_parallel_rpm = effective_rpm // parallel_workers if effective_rpm >= parallel_workers else 1
+    
+    # Recommended batch size: try to use larger batches to reduce total requests
+    # But don't exceed max_batch_size
+    recommended_batch_size = min(max_batch_size, max(1, total_items // max(1, total_items // max_batch_size)))
+    
+    # Number of batches needed
+    num_batches = (total_items + recommended_batch_size - 1) // recommended_batch_size
+    
+    # Estimated time: we can process parallel_workers batches simultaneously
+    # Each batch takes ~1 request, so time = num_batches / (parallel_workers * max_parallel_rpm) minutes
+    # Actually, with ThreadPoolExecutor, we're limited by both workers and rate limits
+    effective_batches_per_minute = min(parallel_workers * 60 / 5, effective_rpm)  # assuming ~5s per request
+    if effective_batches_per_minute < 1:
+        effective_batches_per_minute = 1
+    
+    estimated_time_minutes = max(1, num_batches / effective_batches_per_minute)
+    
+    return {
+        "recommended_batch_size": recommended_batch_size,
+        "estimated_batches": num_batches,
+        "estimated_time_minutes": round(estimated_time_minutes, 1),
+        "provider_rpm": rpm,
+        "effective_rpm": effective_rpm,
+        "parallel_workers": parallel_workers,
+        "safety_factor": safety_factor,
+    }
+
+
 class ProviderConfig(BaseModel):
     """
     LLM provider configuration for AI classification.
@@ -61,23 +176,63 @@ class ProviderConfig(BaseModel):
     configuration load time instead of failing obscurely at inference time.
     """
 
-    name: Literal["ollama", "fake"] = Field(
+    model_config = ConfigDict(extra="forbid")
+
+    name: Literal["gemini", "anthropic", "openai", "fake"] = Field(
         ..., description="LLM backend to use for classification"
     )
     model: str = Field(
         ..., min_length=1, description="Model name as known by the provider"
     )
-    base_url: str = Field(
-        default="http://localhost:11434",
-        description="Ollama API base URL (ignored by non-HTTP providers)",
+    base_url: Optional[str] = Field(
+        default=None,
+        description="API base URL (ignored by non-HTTP providers)",
     )
     timeout_seconds: float = Field(
-        default=30.0, gt=0, description="Per-request timeout in seconds"
+        default=30.0, gt=0, le=300, description="Per-request timeout in seconds"
+    )
+    temperature: float = Field(
+        default=0.1, ge=0.0, le=2.0, description="Generation temperature"
+    )
+    api_key_env: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Environment variable name for API key",
+    )
+    # Rate limiting config (optional - uses defaults if not specified)
+    rpm: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Requests per minute limit (optional, uses provider default if not set)"
+    )
+    rpd: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Requests per day limit (optional, uses provider default if not set)"
+    )
+    tpm: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Tokens per minute limit (optional, uses provider default if not set)"
+    )
+    max_batch_size: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=100,
+        description="Maximum items per batch request (default 50)"
+    )
+    parallel_workers: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=10,
+        description="Number of parallel workers for batch processing (default 4)"
     )
 
     @field_validator("base_url")
     @classmethod
-    def validate_base_url(cls, v: str) -> str:
+    def validate_base_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
         if not v.startswith(("http://", "https://")):
             raise ValueError("base_url must be an http:// or https:// URL")
         return v.rstrip("/")
@@ -88,6 +243,152 @@ class ProviderConfig(BaseModel):
         if not v.strip():
             raise ValueError("model must be a non-empty name")
         return v
+
+    @field_validator("base_url", "model", "api_key_env", "temperature", "timeout_seconds", mode="before")
+    @classmethod
+    def resolve_env_vars(cls, v: str) -> str:
+        """Resolve ${VAR} environment variables in string values."""
+        if isinstance(v, str):
+            return os.path.expandvars(v)
+        return v
+
+    @model_validator(mode="after")
+    def set_provider_defaults(self) -> "ProviderConfig":
+        """Set provider-specific defaults after validation."""
+        provider_defaults = {
+            "gemini": {
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "model": "gemini-3.5-flash-lite",
+                "api_key_env": "GEMINI_API_KEY",
+                "rpm": 1000,
+                "rpd": 250000,
+                "tpm": 4000000,
+                "max_batch_size": 50,
+                "parallel_workers": 4,
+            },
+            "anthropic": {
+                "base_url": "https://api.anthropic.com/v1",
+                "model": "claude-3-5-sonnet-20241022",
+                "api_key_env": "ANTHROPIC_API_KEY",
+                "rpm": 50,
+                "rpd": 10000,
+                "tpm": 400000,
+                "max_batch_size": 20,
+                "parallel_workers": 4,
+            },
+            "openai": {
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o",
+                "api_key_env": "OPENAI_API_KEY",
+                "rpm": 500,
+                "rpd": 10000,
+                "tpm": 30000000,
+                "max_batch_size": 50,
+                "parallel_workers": 4,
+            },
+            "fake": {
+                "base_url": "http://localhost:11434",  # Not used for fake provider
+                "model": "fake-model",
+                "api_key_env": "FAKE_API_KEY",
+                "rpm": 10000,
+                "rpd": 1000000,
+                "tpm": 10000000,
+                "max_batch_size": 100,
+                "parallel_workers": 4,
+            },
+        }
+        
+        defaults = provider_defaults.get(self.name, {})
+        
+        if self.base_url is None or self.base_url == "":
+            self.base_url = defaults.get("base_url", "https://generativelanguage.googleapis.com/v1beta")
+        
+        if self.model is None or self.model == "":
+            self.model = defaults.get("model", "gemini-3.5-flash-lite")
+        
+        if self.api_key_env is None or self.api_key_env == "":
+            self.api_key_env = defaults.get("api_key_env", "GEMINI_API_KEY")
+        
+        # Set rate limiting defaults
+        if self.rpm is None:
+            self.rpm = defaults.get("rpm", 60)
+        if self.rpd is None:
+            self.rpd = defaults.get("rpd", 1500)
+        if self.tpm is None:
+            self.tpm = defaults.get("tpm", 200000)
+        if self.max_batch_size is None:
+            self.max_batch_size = defaults.get("max_batch_size", 50)
+        if self.parallel_workers is None:
+            self.parallel_workers = defaults.get("parallel_workers", 4)
+        
+        # Ensure base_url is valid
+        if self.base_url and not self.base_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must be an http:// or https:// URL")
+        if self.base_url:
+            self.base_url = self.base_url.rstrip("/")
+        
+        return self
+
+    def get_rate_limits(self) -> dict:
+        """Get rate limits for this provider/model combination."""
+        return {
+            "rpm": self.rpm,
+            "rpd": self.rpd,
+            "tpm": self.tpm,
+        }
+
+    def calculate_optimal_batch_config(self, total_items: int, safety_factor: float = 0.8) -> dict:
+        """
+        Calculate optimal batch size and estimated completion time based on rate limits.
+        
+        Args:
+            total_items: Total number of items to classify
+            safety_factor: Safety margin for rate limits (0.8 = 80% of limit)
+        
+        Returns:
+            Dict with recommended batch_size, estimated_batches, estimated_time_minutes, etc.
+        """
+        return calculate_optimal_batch_config(
+            provider_name=self.name,
+            model_name=self.model,
+            total_items=total_items,
+            max_batch_size=self.max_batch_size,
+            parallel_workers=self.parallel_workers,
+            safety_factor=safety_factor,
+            rpm=self.rpm,
+            rpd=self.rpd,
+            tpm=self.tpm,
+        )
+
+    @property
+    def api_key(self) -> str:
+        """Get API key from environment variable.
+
+        Raises:
+            ValueError: If environment variable is not set.
+        """
+        key = os.environ.get(self.api_key_env)
+        if not key:
+            raise ValueError(
+                f"API key environment variable '{self.api_key_env}' not set. "
+                f"Please set {self.api_key_env} in your environment."
+            )
+        return key
+
+    @property
+    def api_key(self) -> str:
+        """Get API key from environment variable.
+
+        Raises:
+            ValueError: If environment variable is not set.
+        """
+        key = os.environ.get(self.api_key_env)
+        if not key:
+            raise ValueError(
+                f"API key environment variable '{self.api_key_env}' not set. "
+                f"Please set {self.api_key_env} in your environment."
+            )
+        return key
 
 
 class EvidenceGuardrails(BaseModel):
@@ -180,7 +481,11 @@ def load_vibe_config(vibe_key: str, config_dir: Optional[Path] = None) -> Produc
         raise FileNotFoundError(f"Vibe configuration not found: {config_path}")
 
     with open(config_path, "r", encoding="utf-8") as f:
-        raw_config = yaml.safe_load(f)
+        raw_yaml = f.read()
+
+    # Resolve environment variables in YAML (e.g., ${VAR_NAME})
+    expanded_yaml = os.path.expandvars(raw_yaml)
+    raw_config = yaml.safe_load(expanded_yaml)
 
     vibe = ProductVibe(**raw_config)
     _vibe_cache[cache_key] = vibe

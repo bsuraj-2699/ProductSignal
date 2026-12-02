@@ -19,7 +19,7 @@ ClassificationStatusType = Literal["active", "superseded"]
 # taxonomy context (e.g. values smuggled in via model_copy(update=...))
 SENTIMENT_VALUES: tuple = get_args(SentimentType)
 SEVERITY_VALUES: tuple = get_args(SeverityType)
-EVIDENCE_SUPPORTS_VALUES: tuple = ("category", "severity", "sentiment", "product_area")
+EVIDENCE_SUPPORTS_VALUES: tuple = ("category", "severity", "sentiment", "product_area", "customer_intent")
 
 # Classification lifecycle statuses (enforced in models and repository, so the
 # rule holds on migrated databases that lack the schema CHECK constraint)
@@ -68,7 +68,7 @@ class EvidenceQuote(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
     quote: str = Field(..., description="Verbatim quote from the original feedback text")
-    supports: Literal["category", "severity", "sentiment", "product_area"] = Field(
+    supports: Literal["category", "severity", "sentiment", "product_area", "customer_intent"] = Field(
         ..., description="Which classification aspect this quote supports"
     )
 

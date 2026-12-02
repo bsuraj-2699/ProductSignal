@@ -107,12 +107,23 @@ evidence_guardrails:
   preserve_original_feedback: true
   max_claims_without_evidence: 0
 
+# Experiment hypothesis template for SaaS
+experiment_hypothesis_template:
+  - problem_statement
+  - hypothesis_statement
+  - target_segment
+  - primary_metric
+  - secondary_metrics
+  - test_approach
+  - guardrails
+
 # Clustering configuration
 clustering:
   similarity_threshold: 0.75
   min_cluster_size: 2
   max_clusters: 50
   representative_selection: "centroid"
+  embedding_model: "all-MiniLM-L6-v2"
 
 # Classification configuration
 classification:
@@ -121,9 +132,12 @@ classification:
   timeout_seconds: 30
   temperature: 0.1
 
-# LLM provider for AI classification (local inference via Ollama)
+# LLM provider for AI classification (multi-provider: Gemini, Anthropic, OpenAI)
+# Values can be overridden via environment variables (see .env.example)
 provider:
-  name: "ollama"
-  model: "qwen2.5:7b"
-  base_url: "http://localhost:11434"
-  timeout_seconds: 30.0
+  name: ${LLM_PROVIDER}           # gemini, anthropic, openai, fake
+  model: ${LLM_MODEL}             # e.g., gemini-1.5-pro, claude-3-5-sonnet-20241022, gpt-4o
+  base_url: ${LLM_BASE_URL}       # Provider-specific default if not set
+  timeout_seconds: ${LLM_TIMEOUT_SECONDS}  # 30.0
+  temperature: ${LLM_TEMPERATURE}          # 0.1
+  api_key_env: ${LLM_API_KEY_ENV}  # GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY

@@ -1,0 +1,206 @@
+# Contract: Prioritization Models (Pydantic)
+
+**Feature**: Opportunity Scoring  
+**Purpose**: Data validation models for prioritization entities and requests
+
+```python
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+from pydantic import BaseModel, Field, field_validator, ConfigDict
+
+# ============================================================
+# Request/Response Models (API boundaries)
+# ============================================================
+
+class ScoringRunRequest(BaseModel):
+    """Request to run scoring with optional config overrides."""
+    model_config = ConfigDict(extra="forbid")
+    
+    product_id: int = Field(..., description="Product ID to score")
+    # Optional cluster filtering (not in MVP)
+
+class ScoringRunResponse(BaseModel):
+    """Response from clustering run."""
+    opportunities_created: int
+    opportunities_updated: int
+    total_processed: int
+    duration_seconds: float
+    metadata: Dict[str, Any]
+
+class OpportunityListResponse(BaseModel):
+    """Cluster summary for list view."""
+    opportunity_id: int
+    cluster_id: int
+    opportunity_score: float
+    frequency_score: int
+    severity_score: int
+    segment_impact_score: int
+    recency_score: int
+    business_relevance_score: int
+    status: str
+    missing_information: List[str]
+    created_at: str  # ISO format
+
+class OpportunityDetailResponse(BaseModel):
+    """Cluster with member feedback for detail view."""
+    opportunity_id: int
+    cluster_id: int
+    opportunity_score: float
+    frequency_score: int
+    severity_score: int
+    segment_impact_score: int
+    recency_score: int
+    business_relevance_score: int
+    scoring_weights: Dict[str, float]
+    scoring_rationale: Optional[str]
+    missing_information: List[str]
+    status: str
+    created_at: str
+    updated_at: str
+    evidence: List["ClusterMemberResponse"]
+
+class ClusterMemberResponse(BaseModel):
+    """Feedback member in a cluster."""
+    feedback_id: int
+    similarity_score: float
+    is_representative: bool
+    feedback_text: str
+    source: Optional[str]
+    created_at: Optional[str]
+    customer_segment: Optional[str]
+
+class OpportunityReviewRequest(BaseModel):
+    """Request to review/update opportunity status."""
+    model_config = ConfigDict(extra="forbid")
+    
+    opportunity_id: int
+    status: str = Field(..., pattern="^(reviewed|approved|rejected)$")
+
+class EvidenceCreateRequest(BaseModel):
+    """Request to add evidence to an opportunity."""
+    model_config = ConfigDict(extra="forbid")
+    
+    opportunity_id: int
+    feedback_id: Optional[int] = None
+    evidence_type: str = Field(..., pattern="^(direct_quote|aggregated_statistic|pattern_observation)$")
+    relevance_score: float = Field(..., ge=0.0, le=1.0)
+    note: Optional[str] = None
+
+# ============================================================
+# Internal Domain Models (used by service/repository)
+# ============================================================
+
+from dataclasses import dataclass
+import numpy as np
+from numpy.typing import NDArray
+
+@dataclass(frozen=True)
+class DimensionScore:
+    """One dimension's score with metadata."""
+    score: int
+    reasoning: str
+    raw_input: Any
+    weight: float
+    missing_data: bool
+    evidence_refs: List[str]
+
+@dataclass(frozen=True)
+class DimensionRecommendation:
+    """LLM's recommended score for one dimension."""
+    dimension: str
+    score: int
+    reasoning: str
+    evidence_refs: List[str]
+
+@dataclass(frozen=True)
+class ScoreAdvisorResult:
+    """LLM's complete scoring advisory result."""
+    recommendations: List[DimensionRecommendation]
+    overall_rationale: str
+    confidence: float
+
+@dataclass(frozen=True)
+class OpportunityScore:
+    """Complete scoring result for one cluster."""
+    cluster_id: int
+    opportunity_score: float
+    weighted_sum: float
+    dimension_scores: Dict[str, int]
+    dimension_reasoning: Dict[str, str]
+    dimension_weights: Dict[str, float]
+    missing_information: List[str]
+    scoring_rationale: str
+    llm_confidence: float
+    scoring_weights_used: Dict[str, float]
+
+@dataclass(frozen=True)
+class ScoringResult:
+    """Complete scoring result for a product."""
+    scores: List[OpportunityScore]
+    total_clusters: int
+    duration_seconds: float
+    metadata: Dict[str, Any]
+
+@dataclass(frozen=True)
+class ScoringRunResult:
+    """Result of a scoring run."""
+    opportunities_created: int
+    opportunities_updated: int
+    total_processed: int
+    duration_seconds: float
+    metadata: Dict[str, Any]
+
+# ============================================================
+# Validation Helpers
+# ============================================================
+
+def validate_dimension_score(score: int) -> int:
+    """Validate dimension score is 1-5."""
+    if not 1 <= score <= 5:
+        raise ValueError(f"Dimension score must be 1-5, got {score}")
+    return score
+
+def validate_opportunity_score(score: float) -> float:
+    """Validate opportunity score is 20-100."""
+    if not 20.0 <= score <= 100.0:
+        raise ValueError(f"Opportunity score must be 20-100, got {score}")
+    return round(score, 1)
+
+def validate_scoring_weights(weights: Dict[str, float]) -> Dict[str, float]:
+    """Validate scoring weights sum to 1.0 and have all 5 dimensions."""
+    required = {"frequency", "severity", "segment_impact", "recency", "business_relevance"}
+    if set(weights.keys()) != {"frequency", "severity", "segment_impact", "recency", "business_relevance"}:
+        raise ValueError(f"Weights must have exactly these keys: {required}")
+    total = sum(weights.values())
+    if abs(total - 1.0) > 0.001:
+        raise ValueError(f"Weights must sum to 1.0, got {total}")
+    return weights
+
+def validate_opportunity_status(status: str) -> str:
+    """Validate opportunity status."""
+    valid = {"identified", "reviewed", "approved", "rejected", "archived"}
+    if status not in valid:
+        raise ValueError(f"Invalid status '{status}'. Must be one of: {valid}")
+    return status
+
+def validate_evidence_type(ev_type: str) -> str:
+    """Validate evidence type."""
+    valid = {"direct_quote", "aggregated_statistic", "pattern_observation"}
+    if ev_type not in valid:
+        raise ValueError(f"Invalid evidence type '{ev_type}'. Must be one of: {valid}")
+    return ev_type
+
+def validate_relevance_score(score: float) -> float:
+    """Validate evidence relevance score is 0-1."""
+    if not 0.0 <= score <= 1.0:
+        raise ValueError(f"Relevance score must be 0-1, got {score}")
+    return score
+```
+
+### Usage Notes
+
+- **Request/Response models** define the API boundary for Streamlit page ↔ Service
+- **Internal models** (`@dataclass`) used between prioritization components
+- **Validation helpers** reused by service/repository for consistent validation
+- All models use `extra="forbid"` to catch typos/mismatches early
+- ISO format strings for timestamps in responses (Streamlit-friendly)

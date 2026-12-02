@@ -4,8 +4,13 @@ Feedback Ingestion Page for ProductSignal.
 Allows users to upload/select CSV, preview mapping, and import feedback.
 """
 
+# Load environment variables from .env file FIRST, before any other imports
+from dotenv import load_dotenv
+load_dotenv()
+
 import streamlit as st
 import pandas as pd
+import io
 from pathlib import Path
 import sys
 
@@ -13,11 +18,10 @@ import sys
 src_path = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(src_path))
 
-from productsignal.db.connection import check_database_health
+from productsignal.db.connection import check_database_health, get_connection
 from productsignal.ingestion.csv_ingestion import (
     CSVIngestion,
     generate_preview,
-    load_csv,
     validate_csv_schema,
 )
 from productsignal._paths import get_supported_dataset_path
@@ -115,51 +119,14 @@ def check_active_product():
     return True
 
 
-class _TempCSVContext:
-    """Context manager for temporary CSV file cleanup.
-    
-    Ensures temporary CSV files are cleaned up even if exceptions occur
-    or Streamlit reruns are triggered.
-    """
-    def __init__(self):
-        self.path = None
-    
-    def __enter__(self):
-        return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.cleanup()
-        return False  # Don't suppress exceptions
-    
-    def set_path(self, path: Path):
-        """Set the temporary file path to be cleaned up."""
-        # Clean up any existing temp file first
-        self.cleanup()
-        self.path = path
-    
-    def cleanup(self):
-        """Clean up the temporary file if it exists."""
-        if self.path and self.path.exists():
-            try:
-                self.path.unlink()
-            except Exception:
-                pass
-        self.path = None
-
-
-def _get_temp_csv_context():
-    """Get or create the temporary CSV context manager for this session."""
-    if "temp_csv_context" not in st.session_state:
-        st.session_state.temp_csv_context = _TempCSVContext()
-    return st.session_state.temp_csv_context
+def load_csv_bytes(csv_bytes: bytes) -> pd.DataFrame:
+    """Load CSV from bytes."""
+    return pd.read_csv(io.BytesIO(csv_bytes))
 
 
 def render_file_selection():
     """Render file selection/upload section."""
     st.header("1️⃣ Select CSV File")
-
-    # Clean up any previous temporary file before starting fresh
-    _get_temp_csv_context().cleanup()
 
     # Check for default dataset
     default_path = get_supported_dataset_path()
@@ -169,30 +136,42 @@ def render_file_selection():
     with col1:
         if default_path and default_path.exists():
             st.info(f"📁 Found default dataset: `{default_path}`")
-            use_default = st.checkbox("Use default Kaggle dataset", value=True)
+            use_default = st.checkbox("Use default Kaggle dataset", value=True, key="use_default_kaggle")
             if use_default:
+                # Store default path in session state to persist across reruns
+                st.session_state.csv_source = "default"
+                st.session_state.csv_path = str(default_path)
+                # Clear any previous upload
+                st.session_state.pop("csv_bytes", None)
+                st.session_state.pop("csv_filename", None)
                 return default_path
+            else:
+                # User unchecked the default - clear only the default dataset selection
+                # Don't clear an explicit upload (csv_source == "upload")
+                if st.session_state.get("csv_source") == "default":
+                    st.session_state.pop("csv_source", None)
+                    st.session_state.pop("csv_path", None)
 
         uploaded_file = st.file_uploader(
             "Or upload a CSV file",
             type=["csv"],
-            help="Upload a CSV file with the expected Kaggle schema"
+            help="Upload a CSV file with the expected Kaggle schema",
+            key="csv_uploader"
         )
 
         if uploaded_file is not None:
-            # Save to temporary location for processing
-            import tempfile
-            ctx = _get_temp_csv_context()
-            tmp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(mode='wb', suffix='.csv', delete=False) as tmp:
-                    tmp.write(uploaded_file.getvalue())
-                    tmp_path = Path(tmp.name)
-                ctx.set_path(tmp_path)
-                return tmp_path
-            except Exception:
-                ctx.cleanup()
-                raise
+            # Store uploaded file bytes in session state to persist across reruns
+            csv_bytes = uploaded_file.getvalue()
+            st.session_state.csv_source = "upload"
+            st.session_state.csv_bytes = csv_bytes
+            st.session_state.csv_filename = uploaded_file.name
+            return csv_bytes
+        else:
+            # User cleared the upload - clear session state
+            if st.session_state.get("csv_source") == "upload":
+                st.session_state.pop("csv_source", None)
+                st.session_state.pop("csv_bytes", None)
+                st.session_state.pop("csv_filename", None)
 
     with col2:
         if default_path and default_path.exists():
@@ -200,6 +179,13 @@ def render_file_selection():
             st.caption(f"Size: {default_path.stat().st_size / 1024 / 1024:.2f} MB")
             st.caption("Rows: ~8,469")
             st.caption("Columns: 17")
+
+    # Check if we have a persisted source from previous run
+    if "csv_source" in st.session_state:
+        if st.session_state.csv_source == "default" and "csv_path" in st.session_state:
+            return Path(st.session_state.csv_path)
+        elif st.session_state.csv_source == "upload" and "csv_bytes" in st.session_state:
+            return st.session_state.csv_bytes
 
     return None
 
@@ -305,50 +291,71 @@ def render_import(ingestion, df, preview):
     """Render import button and handle import."""
     st.header("4️⃣ Import")
 
+    # Check if we have a previous import result to display
+    if "last_import_result" in st.session_state:
+        result = st.session_state.last_import_result
+        has_transaction_failure = any(
+            "Transaction failed" in err.get("reason", "") for err in result.errors
+        )
+
+        if has_transaction_failure:
+            st.error("Import failed - transaction rolled back")
+        elif result.imported > 0:
+            st.success("Import completed successfully!")
+        else:
+            st.warning("Import completed with no records imported")
+
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Total Rows", result.total_rows)
+        with col2:
+            st.metric("✅ Imported", result.imported)
+        with col3:
+            st.metric("❌ Rejected", result.rejected)
+        with col4:
+            st.metric("⚠️ Duplicate Imports Skipped", result.duplicate_imports)
+
+        if result.errors:
+            st.subheader("Errors")
+            for err in result.errors[:20]:
+                st.error(f"Row {err['row_index']} ({err['external_id']}): {err['reason']}")
+            if len(result.errors) > 20:
+                st.caption(f"... and {len(result.errors) - 20} more errors")
+
+        if result.warnings:
+            st.subheader("Warnings")
+            for warn in result.warnings[:20]:
+                st.warning(warn)
+
+        if st.button("🔄 Start New Import", use_container_width=True):
+            del st.session_state.last_import_result
+            st.rerun()
+
+        st.divider()
+
     col1, col2, col3 = st.columns(3)
 
     with col1:
+        # Check if force re-import is enabled
+        force_reimport = st.session_state.get("force_reimport", False)
+        force_reimport = st.checkbox("🔄 Force re-import (clear existing data first)", value=force_reimport)
+        st.session_state.force_reimport = force_reimport
+
         if st.button("🚀 Import Feedback", type="primary", use_container_width=True,
                      disabled=preview.validation_summary.get("valid", 0) == 0):
             with st.spinner("Importing feedback records..."):
+                # If force re-import is enabled, clear existing data first
+                if st.session_state.get("force_reimport", False):
+                    with st.spinner("Clearing existing data..."):
+                        with get_connection() as conn:
+                            conn.execute("DELETE FROM feedback WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.execute("DELETE FROM classifications WHERE product_id = ?", (st.session_state.active_product.product_id,))
+                            conn.commit()
+
                 result = ingestion.import_df(df)
 
-            # Display results
-            has_transaction_failure = any(
-                "Transaction failed" in err.get("reason", "") for err in result.errors
-            )
-
-            if has_transaction_failure:
-                st.error("Import failed - transaction rolled back")
-            elif result.imported > 0:
-                st.success("Import completed successfully!")
-            else:
-                st.warning("Import completed with no records imported")
-
-            col1, col2, col3, col4 = st.columns(4)
-            with col1:
-                st.metric("Total Rows", result.total_rows)
-            with col2:
-                st.metric("✅ Imported", result.imported)
-            with col3:
-                st.metric("❌ Rejected", result.rejected)
-            with col4:
-                st.metric("⚠️ Duplicate Imports Skipped", result.duplicate_imports)
-
-            if result.errors:
-                st.subheader("Errors")
-                for err in result.errors[:20]:
-                    st.error(f"Row {err['row_index']} ({err['external_id']}): {err['reason']}")
-                if len(result.errors) > 20:
-                    st.caption(f"... and {len(result.errors) - 20} more errors")
-
-            if result.warnings:
-                st.subheader("Warnings")
-                for warn in result.warnings[:20]:
-                    st.warning(warn)
-
-            # Clean up temporary file before rerun
-            _get_temp_csv_context().cleanup()
+            # Store result in session state to persist across rerun
+            st.session_state.last_import_result = result
             st.rerun()
 
     with col2:
@@ -382,33 +389,26 @@ def main():
 
     # Check active product
     if not check_active_product():
-        _get_temp_csv_context().cleanup()
         return
 
     render_page_header()
     render_dataset_info()
 
-    # File selection
-    file_path = render_file_selection()
+    # File selection - returns Path (default dataset) or bytes (uploaded file)
+    csv_input = render_file_selection()
 
-    if file_path is None:
+    if csv_input is None:
         st.info("👆 Please select or upload a CSV file to begin")
-        _get_temp_csv_context().cleanup()
         return
-
-    # Track temporary file lifecycle; the bundled Kaggle source CSV is never deleted
-    default_path = get_supported_dataset_path()
-    ctx = _get_temp_csv_context()
-    is_temp = default_path is None or not file_path.samefile(default_path)
-    if is_temp:
-        ctx.set_path(file_path)
-    else:
-        ctx.cleanup()
 
     try:
         # Load CSV (friendly error instead of a raw traceback)
         try:
-            df = load_csv(file_path)
+            if isinstance(csv_input, Path):
+                df = pd.read_csv(csv_input)
+            else:
+                # csv_input is bytes from uploaded file
+                df = load_csv_bytes(csv_input)
         except Exception as e:
             st.error(f"❌ Failed to load CSV: {e}")
             return
@@ -425,13 +425,11 @@ def main():
 
         preview = generate_preview(df, product_id)
 
-        # Render preview and import section (import cleans up before st.rerun)
+        # Render preview and import section
         render_preview(preview, df)
         render_import(ingestion, df, preview)
-    finally:
-        # Runs on every exit path: CSV parsing errors, preview exceptions,
-        # schema-validation early return, and the rerun triggered after import.
-        ctx.cleanup()
+    except Exception as e:
+        st.error(f"❌ Unexpected error: {e}")
 
 
 if __name__ == "__main__":

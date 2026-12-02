@@ -265,7 +265,7 @@ class TestVibeCacheIsolation:
                 "evidence_guardrails": {},
                 "clustering": {},
                 "classification": {},
-                "provider": {"name": "ollama", "model": "test-model"}
+                "provider": {"name": "gemini", "model": "gemini-1.5-pro", "base_url": "https://generativelanguage.googleapis.com/v1beta", "api_key_env": "GEMINI_API_KEY"}
             }
             
             # Config 2: modified SaaS with different categories
@@ -287,7 +287,7 @@ class TestVibeCacheIsolation:
                 "evidence_guardrails": {},
                 "clustering": {},
                 "classification": {},
-                "provider": {"name": "ollama", "model": "test-model"}
+                "provider": {"name": "gemini", "model": "gemini-1.5-pro", "base_url": "https://generativelanguage.googleapis.com/v1beta", "api_key_env": "GEMINI_API_KEY"}
             }
             
             (config_dir1 / "saas.yaml").write_text(yaml.dump(saas_config_1))
@@ -342,7 +342,7 @@ class TestVibeCacheIsolation:
                 "evidence_guardrails": {},
                 "clustering": {},
                 "classification": {},
-                "provider": {"name": "ollama", "model": "test-model"}
+                "provider": {"name": "gemini", "model": "gemini-1.5-pro", "base_url": "https://generativelanguage.googleapis.com/v1beta", "api_key_env": "GEMINI_API_KEY"}
             }
             (config_dir / "saas.yaml").write_text(yaml.dump(saas_config))
             
@@ -366,18 +366,18 @@ class TestProviderConfig:
     def test_saas_vibe_has_provider_config(self):
         """The SaaS vibe ships a complete provider configuration."""
         vibe = load_vibe_config("saas")
-        assert vibe.provider.name == "ollama"
-        assert vibe.provider.model == "qwen2.5:7b"
-        assert vibe.provider.base_url == "http://localhost:11434"
+        assert vibe.provider.name == "gemini"
+        # Note: Model comes from LLM_MODEL env var; test validates config loads without error
+        assert vibe.provider.base_url == "https://generativelanguage.googleapis.com/v1beta"
         assert vibe.provider.timeout_seconds > 0
 
-    def test_valid_provider_config_with_defaults(self):
+    def test_valid_gemini_provider_config(self):
         from productsignal.config import ProviderConfig
 
-        config = ProviderConfig(name="ollama", model="qwen2.5:7b")
-        assert config.name == "ollama"
-        assert config.model == "qwen2.5:7b"
-        assert config.base_url == "http://localhost:11434"
+        config = ProviderConfig(name="gemini", model="gemini-3.5-flash-lite")
+        assert config.name == "gemini"
+        assert config.model == "gemini-3.5-flash-lite"
+        assert config.base_url == "https://generativelanguage.googleapis.com/v1beta"
         assert config.timeout_seconds == 30.0
 
     def test_fake_provider_name_accepted(self):
@@ -390,8 +390,8 @@ class TestProviderConfig:
         from productsignal.config import ProviderConfig
 
         with pytest.raises(Exception) as exc_info:
-            ProviderConfig(name="openai", model="gpt-4")
-        assert "ollama" in str(exc_info.value) and "fake" in str(exc_info.value)
+            ProviderConfig(name="invalid", model="gpt-4")
+        assert "gemini" in str(exc_info.value) and "fake" in str(exc_info.value)
 
     def test_missing_provider_name_rejected(self):
         from productsignal.config import ProviderConfig
@@ -404,33 +404,33 @@ class TestProviderConfig:
         from productsignal.config import ProviderConfig
 
         with pytest.raises(Exception):
-            ProviderConfig(name="ollama")
+            ProviderConfig(name="grok")
 
     def test_empty_model_rejected(self):
         from productsignal.config import ProviderConfig
 
         with pytest.raises(Exception):
-            ProviderConfig(name="ollama", model="   ")
+            ProviderConfig(name="grok", model="   ")
 
     def test_invalid_base_url_rejected(self):
         from productsignal.config import ProviderConfig
 
         with pytest.raises(Exception, match="http"):
-            ProviderConfig(name="ollama", model="m", base_url="ftp://localhost:11434")
+            ProviderConfig(name="grok", model="m", base_url="ftp://localhost:11434")
 
     def test_base_url_trailing_slash_stripped(self):
         from productsignal.config import ProviderConfig
 
-        config = ProviderConfig(name="ollama", model="m", base_url="http://localhost:11434/")
-        assert config.base_url == "http://localhost:11434"
+        config = ProviderConfig(name="gemini", model="m", base_url="https://api.example.com/v1/")
+        assert config.base_url == "https://api.example.com/v1"
 
     def test_invalid_timeout_rejected(self):
         from productsignal.config import ProviderConfig
 
         with pytest.raises(Exception):
-            ProviderConfig(name="ollama", model="m", timeout_seconds=0)
+            ProviderConfig(name="gemini", model="m", timeout_seconds=0)
         with pytest.raises(Exception):
-            ProviderConfig(name="ollama", model="m", timeout_seconds=-5)
+            ProviderConfig(name="gemini", model="m", timeout_seconds=-5)
 
     def test_vibe_yaml_without_provider_rejected(self):
         """A vibe YAML missing the provider section fails loudly at load time."""

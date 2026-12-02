@@ -52,7 +52,7 @@ class LLMProvider(Protocol):
 
     @property
     def provider_name(self) -> str:
-        """Provider identity (e.g. 'ollama', 'fake')."""
+        """Provider identity (e.g. 'grok', 'fake')."""
         ...
 
     @property
