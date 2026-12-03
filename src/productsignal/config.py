@@ -53,7 +53,7 @@ class ClassificationConfig(BaseModel):
     """Classification configuration."""
 
     batch_size: int = Field(default=10, ge=1)
-    max_retries: int = Field(default=3, ge=0)
+    max_retries: int = Field(default=5, ge=0)
     timeout_seconds: int = Field(default=30, ge=1)
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
 
@@ -98,6 +98,11 @@ def get_rate_limits(provider_name: str, model_name: str) -> dict:
     return provider_limits.get(model_name, provider_limits.get("default", {"rpm": 60, "rpd": 1500, "tpm": 200000}))
 
 
+TARGET_BATCH_SIZE = 20
+BATCH_OVERHEAD_SECONDS = 3.0
+SECONDS_PER_ITEM = 0.35
+
+
 def calculate_optimal_batch_config(
     provider_name: str,
     model_name: str,
@@ -136,26 +141,22 @@ def calculate_optimal_batch_config(
     # Calculate max requests per minute with safety factor
     effective_rpm = int(rpm * safety_factor)
     
-    # With parallel workers, we can make parallel_workers requests simultaneously
-    # But we should not exceed effective_rpm across all workers
-    max_parallel_rpm = effective_rpm // parallel_workers if effective_rpm >= parallel_workers else 1
-    
-    # Recommended batch size: try to use larger batches to reduce total requests
-    # But don't exceed max_batch_size
-    recommended_batch_size = min(max_batch_size, max(1, total_items // max(1, total_items // max_batch_size)))
-    
-    # Number of batches needed
+    # Batch size: model output is generated token by token, so one huge batch
+    # is one long serial answer (and a bigger loss when it fails). ~20 items
+    # per request run in parallel measured ~3-7x faster than 50 x 4 workers
+    # on gemini-3.5-flash-lite (100 rows: 7-21s vs 22-50s).
+    recommended_batch_size = max(1, min(max_batch_size, TARGET_BATCH_SIZE, total_items or 1))
     num_batches = (total_items + recommended_batch_size - 1) // recommended_batch_size
-    
-    # Estimated time: we can process parallel_workers batches simultaneously
-    # Each batch takes ~1 request, so time = num_batches / (parallel_workers * max_parallel_rpm) minutes
-    # Actually, with ThreadPoolExecutor, we're limited by both workers and rate limits
-    effective_batches_per_minute = min(parallel_workers * 60 / 5, effective_rpm)  # assuming ~5s per request
-    if effective_batches_per_minute < 1:
-        effective_batches_per_minute = 1
-    
-    estimated_time_minutes = max(1, num_batches / effective_batches_per_minute)
-    
+
+    # Time: waves of parallel requests; each request takes roughly a fixed
+    # overhead plus time per item (~170 output tokens per row). Requests per
+    # minute can also cap throughput.
+    seconds_per_batch = BATCH_OVERHEAD_SECONDS + SECONDS_PER_ITEM * recommended_batch_size
+    waves = -(-num_batches // max(1, parallel_workers))
+    minutes_by_concurrency = waves * seconds_per_batch / 60
+    minutes_by_rpm = num_batches / max(1, effective_rpm)
+    estimated_time_minutes = max(minutes_by_concurrency, minutes_by_rpm)
+
     return {
         "recommended_batch_size": recommended_batch_size,
         "estimated_batches": num_batches,
@@ -224,8 +225,8 @@ class ProviderConfig(BaseModel):
     parallel_workers: Optional[int] = Field(
         default=None,
         ge=1,
-        le=10,
-        description="Number of parallel workers for batch processing (default 4)"
+        le=16,
+        description="Maximum requests in flight for batch processing; the adaptive limiter may run fewer"
     )
 
     @field_validator("base_url")
@@ -264,7 +265,7 @@ class ProviderConfig(BaseModel):
                 "rpd": 250000,
                 "tpm": 4000000,
                 "max_batch_size": 50,
-                "parallel_workers": 4,
+                "parallel_workers": 8,
             },
             "anthropic": {
                 "base_url": "https://api.anthropic.com/v1",
@@ -284,7 +285,7 @@ class ProviderConfig(BaseModel):
                 "rpd": 10000,
                 "tpm": 30000000,
                 "max_batch_size": 50,
-                "parallel_workers": 4,
+                "parallel_workers": 8,
             },
             "fake": {
                 "base_url": "http://localhost:11434",  # Not used for fake provider
@@ -418,6 +419,7 @@ class ProductVibe(BaseModel):
     analytical_questions: Dict[str, List[str]] = Field(default_factory=dict, description="Analytical questions by category")
     confidence_review_threshold: float = Field(default=0.7, ge=0.0, le=1.0)
     opportunity_brief_sections: List[str] = Field(default_factory=list)
+    experiment_hypothesis_template: List[str] = Field(default_factory=list)
     evidence_guardrails: EvidenceGuardrails = Field(default_factory=EvidenceGuardrails)
     clustering: ClusteringConfig = Field(default_factory=ClusteringConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)

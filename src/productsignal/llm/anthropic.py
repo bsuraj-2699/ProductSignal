@@ -20,6 +20,7 @@ from .base import (
     LLMResponse,
     LLMResponseError,
     LLMTimeoutError,
+    parse_retry_after,
 )
 
 
@@ -64,6 +65,7 @@ class AnthropicProvider:
             api_key=self._api_key,
             base_url=self._base_url,
             timeout=timeout_seconds,
+            max_retries=0,  # retries are ResilientProvider's job
         )
 
     @property
@@ -139,80 +141,25 @@ class AnthropicProvider:
             # Ignore other exceptions from the dummy request
             pass
         
-        # Retry configuration for rate limits (429)
-        max_retries = 3
-        base_delay = 1.0  # seconds
-        
-        for attempt in range(max_retries + 1):
-            try:
-                response = self._client.messages.create(
-                    **kwargs,
-                    timeout=timeout
-                )
-            except anthropic.APITimeoutError as exc:
-                raise LLMTimeoutError(
-                    f"Anthropic request timed out after {timeout}s"
-                ) from exc
-            except anthropic.APIConnectionError as exc:
-                raise LLMConnectionError(
-                    f"Could not connect to Anthropic at {self._base_url}"
-                ) from exc
-            except anthropic.RateLimitError as exc:
-                if attempt < max_retries:
-                    # Check for retry-after header
-                    retry_after = getattr(exc, 'retry_after', None)
-                    if retry_after:
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            delay = base_delay * (2 ** attempt)
-                    else:
-                        delay = base_delay * (2 ** attempt)
-                    time.sleep(delay)
-                    continue
-                raise LLMResponseError(
-                    "Anthropic rate limit exceeded after retries"
-                ) from exc
-            except (anthropic.APIStatusError, json.JSONDecodeError, ValueError) as exc:
-                # Handle JSON decode errors (malformed response)
-                if isinstance(exc, (json.JSONDecodeError, ValueError)):
-                    raise LLMResponseError(
-                        "Anthropic returned a response that is not valid JSON"
-                    ) from exc
-                if isinstance(exc, anthropic.APIStatusError) and exc.status_code == 429:
-                    if attempt < max_retries:
-                        retry_after = exc.response.headers.get("retry-after")
-                        if retry_after:
-                            try:
-                                delay = float(retry_after)
-                            except ValueError:
-                                delay = base_delay * (2 ** attempt)
-                        else:
-                            delay = base_delay * (2 ** attempt)
-                        time.sleep(delay)
-                        continue
-                    raise LLMResponseError(
-                        "Anthropic rate limit exceeded after retries"
-                    ) from exc
-                elif exc.status_code >= 500:
-                    if attempt < max_retries:
-                        delay = base_delay * (2 ** attempt)
-                        time.sleep(delay)
-                        continue
-                    raise LLMResponseError(
-                        f"Anthropic returned HTTP {exc.status_code}"
-                    ) from exc
-                else:
-                    raise LLMResponseError(
-                        f"Anthropic returned HTTP {exc.status_code}"
-                    ) from exc
-            except anthropic.APIError as exc:
-                raise LLMProviderError(
-                    f"Anthropic request failed: {type(exc).__name__}"
-                ) from exc
-
-            # Success - break out of retry loop
-            break
+        # Single attempt: ResilientProvider owns retry policy and uses the
+        # status_code / retry_after reported here.
+        try:
+            response = self._client.messages.create(**kwargs, timeout=timeout)
+        except anthropic.APITimeoutError as exc:
+            raise LLMTimeoutError(f"Anthropic request timed out after {timeout}s") from exc
+        except anthropic.APIConnectionError as exc:
+            raise LLMConnectionError(f"Could not connect to Anthropic at {self._base_url}") from exc
+        except anthropic.APIStatusError as exc:
+            headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+            raise LLMResponseError(
+                f"Anthropic returned HTTP {exc.status_code}",
+                status_code=exc.status_code,
+                retry_after=parse_retry_after(headers.get("retry-after")),
+            ) from exc
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise LLMResponseError("Anthropic returned a response that is not valid JSON") from exc
+        except anthropic.APIError as exc:
+            raise LLMProviderError(f"Anthropic request failed: {type(exc).__name__}") from exc
 
         # Extract response text with validation
         if not hasattr(response, 'content') or not response.content:

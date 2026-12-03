@@ -26,7 +26,33 @@ class LLMTimeoutError(LLMProviderError):
 
 
 class LLMResponseError(LLMProviderError):
-    """The provider answered with an HTTP error or a malformed payload."""
+    """The provider answered with an HTTP error or a malformed payload.
+
+    status_code is the HTTP status when the provider answered with one, and
+    retry_after the server's requested wait in seconds (Retry-After header),
+    both None otherwise. They let ResilientProvider decide whether to retry.
+    """
+
+    def __init__(self, message: str = "", *, status_code: Optional[int] = None, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class LLMQuotaExhaustedError(LLMResponseError):
+    """The provider asked to wait longer than is worth retrying (e.g. a
+    daily quota): stop sending requests until retry_after has passed."""
+
+
+def parse_retry_after(value) -> Optional[float]:
+    """Seconds from a Retry-After header value (delta-seconds form only)."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 @dataclass(frozen=True)

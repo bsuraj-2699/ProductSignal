@@ -4,11 +4,10 @@ Cluster naming for Problem Clustering.
 Generates problem titles and descriptions from representative feedback using LLM.
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 from dataclasses import dataclass
-import json
-
 from ..llm.base import LLMProvider, LLMProviderError, LLMTimeoutError, LLMConnectionError
+from ..llm.json_output import JSONOutputError, parse_json_object
 from ..config import ProductVibe
 from .models import ClusterNamingResult, NamingError
 
@@ -81,15 +80,17 @@ class LLMClusterNamer:
         except (LLMProviderError, LLMTimeoutError, LLMConnectionError) as e:
             raise NamingError(f"LLM provider error: {e}") from e
 
-        # Parse JSON
+        # Parse JSON. Some models (e.g. gemini-3.5-flash-lite) wrap the object
+        # in a ```json fence even when asked for JSON only; that is accepted,
+        # surrounding prose is not.
         try:
-            data = json.loads(response.text)
-        except json.JSONDecodeError as e:
+            data = parse_json_object(response.text)
+        except JSONOutputError as e:
             raise NamingError(f"Invalid JSON from LLM: {e}") from e
 
         # Validate
-        title = data.get("problem_title", "").strip()
-        desc = data.get("problem_description", "").strip()
+        title = str(data.get("problem_title") or "").strip()
+        desc = str(data.get("problem_description") or "").strip()
 
         if not title:
             raise NamingError("Missing problem_title in LLM response")

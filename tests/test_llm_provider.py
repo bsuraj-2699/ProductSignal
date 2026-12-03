@@ -26,6 +26,7 @@ from productsignal.llm import (
     LLMResponseError,
     LLMTimeoutError,
     OpenAIProvider,
+    ResilientProvider,
     create_provider,
 )
 from productsignal.config import ProviderConfig
@@ -60,6 +61,8 @@ class _StubProviderHandler(BaseHTTPRequestHandler):
         self.send_response(behavior.get("status", 200))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
+        for name, value in behavior.get("headers", {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -348,6 +351,27 @@ class TestGeminiProvider:
         assert request["body"]["contents"][0]["parts"][0]["text"] == "Classify: dashboard slow"
         assert request["body"]["generationConfig"]["temperature"] == 0.1
 
+    def test_requests_json_output_by_default(self, stub_gemini):
+        """Regression: without responseMimeType, gemini-3.5-flash-lite wraps JSON
+        in a ```json fence, which strict parsers (classification) reject."""
+        provider = GeminiProvider(api_key="test-key", base_url=stub_gemini.base_url, model="m")
+        provider.generate("p")
+        assert stub_gemini.last_request["body"]["generationConfig"] == {"responseMimeType": "application/json"}
+
+        provider.generate("p", temperature=0.2)
+        assert stub_gemini.last_request["body"]["generationConfig"] == {
+            "responseMimeType": "application/json", "temperature": 0.2,
+        }
+
+    def test_json_output_can_be_disabled(self, stub_gemini):
+        provider = GeminiProvider(api_key="test-key", base_url=stub_gemini.base_url, model="m", response_mime_type=None)
+        provider.generate("p")
+        assert "generationConfig" not in stub_gemini.last_request["body"]
+
+    def test_model_name_property(self):
+        """Regression: model_name returned a non-existent attribute (AttributeError)."""
+        assert GeminiProvider(api_key="test-key", model="gemini-3.5-flash-lite").model_name == "gemini-3.5-flash-lite"
+
     def test_system_prompt_and_temperature_included_when_given(self, stub_gemini):
         provider = GeminiProvider(api_key="test-key", base_url=stub_gemini.base_url, model="m")
         provider.generate("p", system_prompt="sys", temperature=0.3)
@@ -416,6 +440,24 @@ class TestGeminiProvider:
 
         with pytest.raises(LLMResponseError, match="HTTP 500"):
             provider.generate("p")
+
+    def test_http_error_reports_status_and_retry_after(self, stub_gemini):
+        """Providers make one attempt and report what ResilientProvider needs to retry."""
+        stub_gemini.behavior = {"status": 429, "json": {}, "headers": {"Retry-After": "7"}}
+        provider = GeminiProvider(api_key="test-key", base_url=stub_gemini.base_url, model="m")
+        with pytest.raises(LLMResponseError) as info:
+            provider.generate("p")
+        assert (info.value.status_code, info.value.retry_after) == (429, 7.0)
+
+    def test_retry_delay_read_from_gemini_error_body(self, stub_gemini):
+        stub_gemini.behavior = {"status": 429, "json": {"error": {"code": 429, "details": [
+            {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"},
+        ]}}}
+        provider = GeminiProvider(api_key="test-key", base_url=stub_gemini.base_url, model="m")
+        with pytest.raises(LLMResponseError) as info:
+            provider.generate("p")
+        assert info.value.retry_after == 37.0
 
     def test_malformed_json_raises_llm_response_error(self, stub_gemini):
         stub_gemini.behavior = {"status": 200, "raw": b"this is not json"}
@@ -837,7 +879,8 @@ class TestProviderFactory:
         )
         provider = create_provider(config)
 
-        assert isinstance(provider, GeminiProvider)
+        assert isinstance(provider, ResilientProvider)  # retry + adaptive concurrency
+        assert isinstance(provider.inner, GeminiProvider)
         assert provider.model_name == "gemini-1.5-pro"
         assert provider.base_url == "https://generativelanguage.googleapis.com/v1beta"
         assert provider.provider_name == "gemini"
@@ -850,7 +893,8 @@ class TestProviderFactory:
         )
         provider = create_provider(config)
 
-        assert isinstance(provider, AnthropicProvider)
+        assert isinstance(provider, ResilientProvider)  # retry + adaptive concurrency
+        assert isinstance(provider.inner, AnthropicProvider)
         assert provider.model_name == "claude-3-5-sonnet-20241022"
         assert provider.base_url == "https://api.anthropic.com/v1"
         assert provider.provider_name == "anthropic"
@@ -863,7 +907,8 @@ class TestProviderFactory:
         )
         provider = create_provider(config)
 
-        assert isinstance(provider, OpenAIProvider)
+        assert isinstance(provider, ResilientProvider)  # retry + adaptive concurrency
+        assert isinstance(provider.inner, OpenAIProvider)
         assert provider.model_name == "gpt-4o"
         assert provider.base_url == "https://api.openai.com/v1"
         assert provider.provider_name == "openai"

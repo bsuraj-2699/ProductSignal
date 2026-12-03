@@ -32,11 +32,92 @@ _CLASSIFICATION_MIGRATION_COLUMNS = [
     ("error_note", "ALTER TABLE classifications ADD COLUMN error_note TEXT"),
 ]
 
-# Phase 3.2 experiment hypothesis columns. Applied idempotently.
-_EXPERIMENT_MIGRATION_COLUMNS = [
-    ("version_history", "ALTER TABLE experiments ADD COLUMN version_history TEXT"),
-    ("opportunity_brief_id", "ALTER TABLE experiments ADD COLUMN opportunity_brief_id INTEGER"),
+# Phase 3.2 brief review columns. Applied idempotently.
+_BRIEF_MIGRATION_COLUMNS = [
+    ("version_history", "ALTER TABLE briefs ADD COLUMN version_history TEXT"),
+    ("generation_metadata", "ALTER TABLE briefs ADD COLUMN generation_metadata TEXT"),
 ]
+
+# Phase 3.2 experiments table (spec 009). Used to rebuild pre-3.2 tables.
+_EXPERIMENTS_TABLE_DDL = """
+CREATE TABLE {name} (
+    experiment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL,
+    opportunity_brief_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'archived')),
+    problem_statement TEXT,
+    hypothesis_statement TEXT,
+    target_segment TEXT,
+    primary_metric TEXT,
+    secondary_metrics TEXT,
+    test_approach TEXT,
+    guardrails TEXT,
+    evidence_references TEXT,
+    version_history TEXT,
+    actual_results TEXT,
+    generation_metadata TEXT,
+    generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (opportunity_id) REFERENCES opportunities(opportunity_id) ON DELETE CASCADE,
+    FOREIGN KEY (opportunity_brief_id) REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
+)
+"""
+
+_PRDS_TABLE_DDL = """
+CREATE TABLE {name} (
+    prd_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_brief_id INTEGER NOT NULL,
+    experiment_id INTEGER,
+    opportunity_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'archived')),
+    problem_statement TEXT,
+    product_context TEXT,
+    user_personas TEXT,
+    goals_and_non_goals TEXT,
+    user_stories TEXT,
+    functional_requirements TEXT,
+    acceptance_criteria TEXT,
+    success_metrics TEXT,
+    risks_and_dependencies TEXT,
+    open_questions TEXT,
+    evidence_references TEXT,
+    version_history TEXT,
+    generation_metadata TEXT,
+    generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (opportunity_brief_id) REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE SET NULL,
+    FOREIGN KEY (opportunity_id) REFERENCES opportunities(opportunity_id) ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
+)
+"""
+
+_PRDS_POST_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS idx_prds_experiment_id ON prds(experiment_id);
+CREATE INDEX IF NOT EXISTS idx_prds_brief_id ON prds(opportunity_brief_id);
+CREATE INDEX IF NOT EXISTS idx_prds_product_id ON prds(product_id);
+CREATE INDEX IF NOT EXISTS idx_prds_status ON prds(status);
+CREATE TRIGGER IF NOT EXISTS update_prds_timestamp
+AFTER UPDATE ON prds
+BEGIN
+    UPDATE prds SET updated_at = CURRENT_TIMESTAMP WHERE prd_id = NEW.prd_id;
+END;
+"""
+
+_EXPERIMENTS_POST_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS idx_experiments_opportunity_id ON experiments(opportunity_id);
+CREATE INDEX IF NOT EXISTS idx_experiments_brief_id ON experiments(opportunity_brief_id);
+CREATE INDEX IF NOT EXISTS idx_experiments_product_id ON experiments(product_id);
+CREATE INDEX IF NOT EXISTS idx_experiments_status ON experiments(status);
+CREATE TRIGGER IF NOT EXISTS update_experiments_timestamp
+AFTER UPDATE ON experiments
+BEGIN
+    UPDATE experiments SET updated_at = CURRENT_TIMESTAMP WHERE experiment_id = NEW.experiment_id;
+END;
+"""
 
 _UQ_CLASSIFICATIONS_ACTIVE = "uq_classifications_active"
 
@@ -192,36 +273,74 @@ def _migrate_classification_schema(conn: sqlite3.Connection) -> None:
 
 def _migrate_experiment_schema(conn: sqlite3.Connection) -> None:
     """
-    Bring the experiments schema up to the Phase 3.2 shape, idempotently.
+    Bring briefs, experiments and prds up to the Phase 3.2/3.3 shape.
 
-    Adds version_history and opportunity_brief_id columns if they don't exist.
+    briefs gains review columns via ALTER TABLE. The pre-3.2 experiments table
+    has incompatible columns and a status CHECK constraint SQLite cannot alter,
+    so it is rebuilt following SQLite's documented table-rebuild procedure.
+    Existing rows cannot be mapped onto the new workflow; if any exist they are
+    copied to `experiments_legacy` before the old table is dropped.
     """
     try:
         conn.execute("BEGIN IMMEDIATE")
-
-        columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(experiments)").fetchall()
-        }
-        if not columns:
-            # Table doesn't exist yet (will be created by schema.sql), nothing to migrate
-            conn.commit()
-            return
-
-        for column_name, alter_sql in _EXPERIMENT_MIGRATION_COLUMNS:
-            if column_name not in columns:
+        brief_columns = {row["name"] for row in conn.execute("PRAGMA table_info(briefs)")}
+        for column_name, alter_sql in _BRIEF_MIGRATION_COLUMNS:
+            if brief_columns and column_name not in brief_columns:
                 conn.execute(alter_sql)
-
-        # Add foreign key constraint for opportunity_brief_id if not exists
-        # Note: SQLite doesn't support adding FK constraints after table creation
-        # This is handled by schema.sql for fresh installs
-
         conn.commit()
     except sqlite3.Error as exc:
         conn.rollback()
-        raise RuntimeError(
-            f"Experiment schema migration failed and was rolled back: {exc}"
-        ) from exc
+        raise RuntimeError(f"Brief schema migration failed and was rolled back: {exc}") from exc
+
+    _rebuild_table_if_missing_column(
+        conn, "experiments", "hypothesis_statement", _EXPERIMENTS_TABLE_DDL, fk_check=("experiments", "prds")
+    )
+    _rebuild_table_if_missing_column(
+        conn, "prds", "opportunity_brief_id", _PRDS_TABLE_DDL, fk_check=("prds",)
+    )
+
+    conn.executescript(_EXPERIMENTS_POST_MIGRATION_SQL)
+    conn.executescript(_PRDS_POST_MIGRATION_SQL)
+    conn.commit()
+
+
+def _rebuild_table_if_missing_column(
+    conn: sqlite3.Connection,
+    table: str,
+    marker_column: str,
+    ddl: str,
+    fk_check: tuple,
+) -> None:
+    """
+    Rebuild `table` from `ddl` when it exists but lacks `marker_column`.
+
+    Follows SQLite's documented table-rebuild procedure (needed to change
+    CHECK/NOT NULL constraints). Existing rows cannot be mapped onto the new
+    shape; if any exist they are copied to `<table>_legacy` first.
+    """
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if not columns or marker_column in columns:
+        return
+    # Foreign key enforcement must be off while the table is swapped, and
+    # the pragma is a no-op inside a transaction.
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]:
+            conn.execute(f"DROP TABLE IF EXISTS {table}_legacy")
+            conn.execute(f"CREATE TABLE {table}_legacy AS SELECT * FROM {table}")
+        conn.execute(ddl.format(name=f"{table}_new"))
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+        violations = [v for t in fk_check for v in conn.execute(f"PRAGMA foreign_key_check({t})").fetchall()]
+        if violations:
+            raise sqlite3.IntegrityError(f"foreign key violations after rebuild: {violations[:5]}")
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise RuntimeError(f"{table} schema migration failed and was rolled back: {exc}") from exc
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def check_database_health(db_path: Optional[Path] = None) -> dict:

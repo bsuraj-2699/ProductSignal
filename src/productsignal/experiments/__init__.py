@@ -1,57 +1,68 @@
 """
-Experiment Hypothesis Generation package for ProductSignal.
+Experiment Hypothesis generation (PRD Feature 7, spec 009).
 
-Provides functionality for generating experiment hypotheses from approved
-opportunity briefs with evidence traceability and validation.
+Turns an approved opportunity brief into a testable hypothesis with verified
+evidence references, a human review workflow, and recorded actual results.
 """
 
+from .engine import ExperimentEngine
+from .export import to_markdown
 from .models import (
+    COMPONENT_TITLES,
+    COMPONENTS,
+    EVIDENCE_REQUIRED_COMPONENTS,
+    SUGGESTED_COMPONENTS,
+    ActualResult,
+    DatabaseError,
+    EvidenceReference,
     Experiment,
     ExperimentComponent,
-    EvidenceReference,
+    ExperimentContext,
+    ExperimentError,
     ExperimentGenerationRequest,
+    ExperimentNotFoundError,
+    ExportError,
+    LLMProviderError,
+    NoClassifiedFeedbackError,
+    OpportunityBriefNotFoundError,
+    OpportunityNotFoundError,
+    ValidationError,
     ValidationResult,
     VersionSnapshot,
-    ExperimentError,
-    OpportunityNotFoundError,
-    OpportunityBriefNotFoundError,
-    NoClassifiedFeedbackError,
-    ValidationError,
-    LLMProviderError,
-    DatabaseError,
-    ExportError,
 )
-
-from .engine import ExperimentEngine
+from .prompting import FEW_SHOT_EXAMPLES, build_experiment_prompt, format_citation
 from .repository import ExperimentRepository
 from .service import ExperimentService
 from .validation import ValidationPipeline
-from .prompting import build_experiment_prompt, format_citation, FEW_SHOT_EXAMPLES
 
 __all__ = [
-    # Models
+    "COMPONENT_TITLES",
+    "COMPONENTS",
+    "EVIDENCE_REQUIRED_COMPONENTS",
+    "SUGGESTED_COMPONENTS",
+    "ActualResult",
+    "EvidenceReference",
     "Experiment",
     "ExperimentComponent",
-    "EvidenceReference",
+    "ExperimentContext",
     "ExperimentGenerationRequest",
     "ValidationResult",
     "VersionSnapshot",
-    # Errors
     "ExperimentError",
     "OpportunityNotFoundError",
     "OpportunityBriefNotFoundError",
     "NoClassifiedFeedbackError",
+    "ExperimentNotFoundError",
     "ValidationError",
     "LLMProviderError",
     "DatabaseError",
     "ExportError",
-    # Core components
     "ExperimentEngine",
     "ExperimentRepository",
     "ExperimentService",
     "ValidationPipeline",
-    # Prompting
     "build_experiment_prompt",
     "format_citation",
     "FEW_SHOT_EXAMPLES",
+    "to_markdown",
 ]

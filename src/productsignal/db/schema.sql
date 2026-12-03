@@ -243,8 +243,10 @@ CREATE TABLE IF NOT EXISTS briefs (
     risks_and_assumptions TEXT,
     recommended_investigation TEXT,
     suggested_next_steps TEXT,
-    evidence_references TEXT,  -- JSON array of feedback_ids
+    evidence_references TEXT,  -- JSON array of {feedback_id, quote, supports}
     status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'archived')),
+    version_history TEXT,  -- JSON array of VersionSnapshot
+    generation_metadata TEXT,  -- JSON {provider, model, prompt_version}
     generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (opportunity_id) REFERENCES opportunities(opportunity_id) ON DELETE CASCADE,
@@ -261,55 +263,64 @@ CREATE INDEX IF NOT EXISTS idx_briefs_status ON briefs(status);
 -- ============================================================
 CREATE TABLE IF NOT EXISTS experiments (
     experiment_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    brief_id INTEGER NOT NULL,
+    opportunity_id INTEGER NOT NULL,
+    opportunity_brief_id INTEGER NOT NULL,
     product_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'archived')),
     problem_statement TEXT,
-    hypothesis TEXT,
+    hypothesis_statement TEXT,
     target_segment TEXT,
     primary_metric TEXT,
-    secondary_metrics TEXT,  -- JSON array stored as TEXT
+    secondary_metrics TEXT,  -- JSON array of strings
     test_approach TEXT,
-    guardrail_metrics TEXT,  -- JSON array stored as TEXT
-    status TEXT DEFAULT 'proposed' CHECK (status IN ('proposed', 'designed', 'running', 'completed', 'archived')),
+    guardrails TEXT,
+    evidence_references TEXT,  -- JSON array of {feedback_id, quote, supports}
+    version_history TEXT,  -- JSON array of VersionSnapshot
+    actual_results TEXT,  -- JSON array of recorded actual metric values
+    generation_metadata TEXT,  -- JSON {provider, model, prompt_version}
     generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (brief_id) REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    FOREIGN KEY (opportunity_id) REFERENCES opportunities(opportunity_id) ON DELETE CASCADE,
+    FOREIGN KEY (opportunity_brief_id) REFERENCES briefs(brief_id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
 );
 
--- Index for experiment queries
-CREATE INDEX IF NOT EXISTS idx_experiments_brief_id ON experiments(brief_id);
-CREATE INDEX IF NOT EXISTS idx_experiments_product_id ON experiments(product_id);
-CREATE INDEX IF NOT EXISTS idx_experiments_status ON experiments(status);
+-- Experiment indexes are created by initialize_database() after the Phase 3.2
+-- migration: databases created before it have an incompatible experiments
+-- table, and indexing its new columns here would fail.
 
 -- ============================================================
 -- prds table: Generated product requirement documents
 -- ============================================================
 CREATE TABLE IF NOT EXISTS prds (
     prd_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    experiment_id INTEGER NOT NULL,
+    opportunity_brief_id INTEGER NOT NULL,
+    experiment_id INTEGER,
+    opportunity_id INTEGER NOT NULL,
     product_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'archived')),
     problem_statement TEXT,
     product_context TEXT,
-    user_personas TEXT,  -- JSON stored as TEXT
+    user_personas TEXT,
     goals_and_non_goals TEXT,
-    user_stories TEXT,  -- JSON array stored as TEXT
-    functional_requirements TEXT,  -- JSON array stored as TEXT
-    acceptance_criteria TEXT,  -- JSON array stored as TEXT
-    success_metrics TEXT,  -- JSON array stored as TEXT
+    user_stories TEXT,
+    functional_requirements TEXT,
+    acceptance_criteria TEXT,
+    success_metrics TEXT,
     risks_and_dependencies TEXT,
-    open_questions TEXT,  -- JSON array stored as TEXT
-    status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'approved', 'exported', 'archived')),
+    open_questions TEXT,
+    evidence_references TEXT,
+    version_history TEXT,
+    generation_metadata TEXT,
     generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE CASCADE,
+    FOREIGN KEY (opportunity_brief_id) REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE SET NULL,
+    FOREIGN KEY (opportunity_id) REFERENCES opportunities(opportunity_id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
 );
 
--- Index for PRD queries
-CREATE INDEX IF NOT EXISTS idx_prds_experiment_id ON prds(experiment_id);
-CREATE INDEX IF NOT EXISTS idx_prds_product_id ON prds(product_id);
-CREATE INDEX IF NOT EXISTS idx_prds_status ON prds(status);
+-- prds indexes are created by initialize_database() after the Phase 3.3 migration.
 
 -- ============================================================
 -- Trigger to update updated_at timestamps
@@ -344,8 +355,3 @@ BEGIN
     UPDATE experiments SET updated_at = CURRENT_TIMESTAMP WHERE experiment_id = NEW.experiment_id;
 END;
 
-CREATE TRIGGER IF NOT EXISTS update_prds_timestamp
-AFTER UPDATE ON prds
-BEGIN
-    UPDATE prds SET updated_at = CURRENT_TIMESTAMP WHERE prd_id = NEW.prd_id;
-END;

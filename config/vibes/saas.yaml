@@ -128,7 +128,7 @@ clustering:
 # Classification configuration
 classification:
   batch_size: 10
-  max_retries: 3
+  max_retries: 5  # rate-limit retries with backoff (~1 min total)
   timeout_seconds: 30
   temperature: 0.1
 

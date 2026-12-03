@@ -20,7 +20,7 @@ from .preprocessing import PreparedFeedback
 # Bump whenever the prompt contract (instructions, output schema, rules)
 # changes in a way that could affect model output. Referenced by the pipeline
 # when recording prompt_version on classifications and attempts.
-PROMPT_VERSION = "cls-v1"
+PROMPT_VERSION = "cls-v2"  # v2: compact output (one-line reasoning, at most 2 short quotes)
 
 FEEDBACK_OPEN = "<feedback>"
 FEEDBACK_CLOSE = "</feedback>"
@@ -66,17 +66,18 @@ def _build_system_prompt(vibe: ProductVibe) -> str:
         f'- "sentiment": string, one of {list(_VALID_SENTIMENTS)} — customer tone',
         f'- "severity": string, one of {list(_VALID_SEVERITIES)} — issue impact',
         f'- "customer_intent": string, one of {list(_VALID_INTENTS)}',
-        '- "summary": string, a concise problem statement of at most 300 '
+        '- "summary": string, a concise problem statement of at most 150 '
         "characters, grounded in the feedback text",
         '- "confidence": number between 0.0 and 1.0 reflecting genuine '
         "uncertainty; do not inflate it",
         f'- "needs_review": boolean, true when confidence is below '
         f"{threshold} or when any critical field is uncertain",
-        '- "evidence_quotes": array of objects with fields "quote" (string) '
-        f'and "supports" (one of {list(_VALID_SUPPORTS)}); may be empty when '
+        '- "evidence_quotes": array of AT MOST 2 objects with fields "quote" '
+        f'(string) and "supports" (one of {list(_VALID_SUPPORTS)}); each quote '
+        "a short phrase (a few words, not whole sentences); may be empty when "
         "the feedback supports nothing specific",
-        '- "classification_reasoning": string, a short explanation citing only '
-        "what the feedback itself supports",
+        '- "classification_reasoning": string, ONE short sentence (at most '
+        "120 characters) citing only what the feedback itself supports",
         '- "mentioned_feature": string or null — a feature or component '
         "EXPLICITLY named in the feedback; never guessed",
         '- "is_actionable": boolean, true when the feedback describes a '

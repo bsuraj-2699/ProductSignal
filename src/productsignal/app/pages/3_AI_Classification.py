@@ -23,7 +23,8 @@ from productsignal.classification.service import classify_feedback, Classificati
 from productsignal.classification.repository import ClassificationRepository
 from productsignal.product_context.repository import get_repository as get_product_repo
 from productsignal.config import load_vibe_config, get_active_vibe
-from productsignal.llm import create_provider
+from productsignal.llm import ResilientProvider, RetryPolicy, create_provider
+from productsignal.classification.service import classify_feedback_batch
 from productsignal.llm.base import LLMConnectionError, LLMTimeoutError, LLMResponseError
 
 
@@ -234,29 +235,41 @@ def run_classification(product_id: int, vibe, batch_size: int, max_retries: int,
     if not rows:
         return {"processed": 0, "success": 0, "failed": 0, "flagged": 0, "errors": []}
     
-    # Initialize LLM provider
+    # Provider with retry/backoff (Max Retries) and adaptive concurrency
+    # capped at the chosen number of parallel workers.
     provider = create_provider(vibe.provider)
-    
-    # Get classification repo for persistence
+    if isinstance(provider, ResilientProvider):
+        provider = ResilientProvider(
+            provider.inner,
+            RetryPolicy(max_attempts=int(max_retries) + 1),
+            max_concurrency=int(parallel_workers),
+        )
+
     class_repo = ClassificationRepository()
-    
-    # Prepare feedback items as (feedback_id, feedback_text) tuples
     feedback_items = [(row["feedback_id"], row["feedback_text"]) for row in rows]
-    
-    # Progress callback wrapper for batched processing
     total = len(feedback_items)
-    processed_count = 0
-    
-    def batch_progress_callback(batch_progress: float, message: str):
-        nonlocal processed_count
+    tally = {"done": 0, "success": 0, "flagged": 0, "errors": []}
+
+    def save_batch(results, batch_errors):
+        """Persist each finished batch immediately: a crash or a closed tab
+        keeps everything saved so far, and the next run resumes with the
+        remaining unclassified rows."""
+        for batch_result in results:
+            try:
+                class_repo.insert_classification(batch_result.classification)
+            except Exception as exc:  # noqa: BLE001 - report per row
+                tally["errors"].append({"feedback_id": batch_result.feedback_id, "error": f"Could not save: {exc}"})
+                continue
+            tally["success"] += 1
+            tally["flagged"] += bool(batch_result.classification.needs_review)
+        tally["errors"] += [{"feedback_id": fid, "error": err} for fid, err in batch_errors]
+        tally["done"] += len(results) + len(batch_errors)
         if progress_callback:
-            # Map batch progress to overall progress
-            overall_progress = min(1.0, processed_count / total + (1 / len(feedback_items)) * batch_progress)
-            progress_callback(overall_progress, message)
-    
-    # Run batched classification
-    from productsignal.classification.service import classify_feedback_batch
-    
+            message = f"Classified {tally['done']} of {total} ({tally['success']} saved, {len(tally['errors'])} failed)"
+            if isinstance(provider, ResilientProvider) and provider.throttles:
+                message += f" · API busy: concurrency reduced to {provider.limiter.limit}"
+            progress_callback(min(1.0, tally["done"] / total), message)
+
     result = classify_feedback_batch(
         feedback_items=feedback_items,
         product_id=product_id,
@@ -266,56 +279,18 @@ def run_classification(product_id: int, vibe, batch_size: int, max_retries: int,
         temperature=temperature,
         max_batch_size=batch_size,
         parallel_workers=parallel_workers,
+        on_batch_done=save_batch,
     )
-    
-    # Persist results in bulk
-    success = 0
-    flagged = 0
-    errors = []
-    
-    for batch_result in result.results:
-        from productsignal.models.classification import ClassificationCreate
-        create = ClassificationCreate(
-            feedback_id=batch_result.classification.feedback_id,
-            product_id=batch_result.classification.product_id,
-            primary_category=batch_result.classification.primary_category,
-            secondary_category=batch_result.classification.secondary_category,
-            inferred_product_area=batch_result.classification.inferred_product_area,
-            sentiment=batch_result.classification.sentiment,
-            severity=batch_result.classification.severity,
-            customer_intent=batch_result.classification.customer_intent,
-            summary=batch_result.classification.summary,
-            confidence=batch_result.classification.confidence,
-            needs_review=batch_result.classification.needs_review,
-            evidence_quotes=batch_result.classification.evidence_quotes,
-            classification_reasoning=batch_result.classification.classification_reasoning,
-            mentioned_feature=batch_result.classification.mentioned_feature,
-            is_actionable=batch_result.classification.is_actionable,
-            classification_status=batch_result.classification.classification_status,
-            model_version=batch_result.classification.model_version,
-            model_name=batch_result.classification.model_name,
-            prompt_version=batch_result.classification.prompt_version,
-            error_note=batch_result.classification.error_note,
-        )
-        class_repo.insert_classification(create)
-        success += 1
-        if batch_result.classification.needs_review:
-            flagged += 1
-    
-    # Add errors
-    errors = [{"feedback_id": fid, "error": err} for fid, err in result.errors]
-    failed = result.failed
-    
-    # Progress callback for completion
+
     if progress_callback:
-        progress_callback(1.0, f"Completed: {success} successful, {failed} failed")
-    
+        progress_callback(1.0, f"Completed: {tally['success']} successful, {len(tally['errors'])} failed")
+
     return {
         "processed": result.total_processed,
-        "success": success,
-        "failed": failed,
-        "flagged": flagged,
-        "errors": errors
+        "success": tally["success"],
+        "failed": len(tally["errors"]),
+        "flagged": tally["flagged"],
+        "errors": tally["errors"],
     }
 
 

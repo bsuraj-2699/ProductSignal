@@ -153,7 +153,7 @@ class TestProductVibe:
         vibe = load_vibe_config("saas")
         classification = vibe.classification
         assert classification.batch_size == 10
-        assert classification.max_retries == 3
+        assert classification.max_retries == 5  # outlasts a per-minute rate-limit window
         assert classification.timeout_seconds == 30
         assert classification.temperature == 0.1
 
@@ -462,7 +462,7 @@ class TestProviderConfig:
         """Adding provider configuration did not disturb existing settings."""
         vibe = load_vibe_config("saas")
         assert vibe.classification.batch_size == 10
-        assert vibe.classification.max_retries == 3
+        assert vibe.classification.max_retries == 5
         assert vibe.classification.timeout_seconds == 30
         assert vibe.classification.temperature == 0.1
         assert vibe.confidence_review_threshold == 0.7

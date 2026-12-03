@@ -21,6 +21,7 @@ from .base import (
     LLMResponse,
     LLMResponseError,
     LLMTimeoutError,
+    parse_retry_after,
 )
 
 
@@ -142,102 +143,31 @@ class OpenAIProvider:
             # Ignore other exceptions from the dummy request
             pass
 
-        # Retry configuration for rate limits (429)
-        max_retries = 3
-        base_delay = 1.0  # seconds
-
-        response = None
-        for attempt in range(max_retries + 1):
-            try:
-                response = self._client.chat.completions.create(
-                    **payload,
-                    timeout=timeout
-                )
-            except openai.APITimeoutError as exc:
-                raise LLMTimeoutError(
-                    f"OpenAI request timed out after {timeout}s"
-                ) from exc
-            except openai.APIConnectionError as exc:
-                raise LLMConnectionError(
-                    f"Could not connect to OpenAI at {self._base_url}"
-                ) from exc
-            except openai.RateLimitError as exc:
-                if attempt < max_retries:
-                    # Check for retry-after header
-                    retry_after = getattr(exc, 'retry_after', None)
-                    if retry_after:
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            delay = base_delay * (2 ** attempt)
-                        else:
-                            delay = base_delay * (2 ** attempt)
-                        time.sleep(delay)
-                        continue
-                    raise LLMResponseError(
-                        "OpenAI rate limit exceeded after retries"
-                    ) from exc
-            except openai.APIStatusError as exc:
-                status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
-                if status_code == 429:
-                    if attempt < max_retries:
-                        retry_after = exc.response.headers.get("retry-after") if exc.response else None
-                        if retry_after:
-                            try:
-                                delay = float(retry_after)
-                            except ValueError:
-                                delay = base_delay * (2 ** attempt)
-                            else:
-                                delay = base_delay * (2 ** attempt)
-                            time.sleep(delay)
-                            continue
-                        raise LLMResponseError(
-                            "OpenAI rate limit exceeded after retries"
-                        ) from exc
-                elif status_code is not None and status_code >= 500:
-                    # For 5xx errors, raise immediately without retry
-                    raise LLMResponseError(
-                        f"OpenAI returned HTTP {status_code}"
-                    ) from exc
-                elif status_code is not None:
-                    raise LLMResponseError(
-                        f"OpenAI returned HTTP {status_code}"
-                    ) from exc
-                else:
-                    raise LLMProviderError(
-                        f"OpenAI request failed: {type(exc).__name__}"
-                    ) from exc
-            except openai.APIError as exc:
-                # Other API errors
-                status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
-                if status_code is not None and status_code >= 500:
-                    raise LLMResponseError(
-                        f"OpenAI returned HTTP {status_code}"
-                    ) from exc
-                elif status_code is not None:
-                    raise LLMResponseError(
-                        f"OpenAI returned HTTP {status_code}"
-                    ) from exc
-                else:
-                    raise LLMProviderError(
-                        f"OpenAI request failed: {type(exc).__name__}"
-                    ) from exc
-            except json.JSONDecodeError as exc:
-                # Malformed JSON response from server
-                raise LLMResponseError(
-                    "OpenAI returned a response that is not valid JSON"
-                ) from exc
-            except ValidationError as exc:
-                # Response validation failed (e.g., non-string content)
-                raise LLMResponseError(
-                    f"OpenAI response validation failed: {exc}"
-                ) from exc
-
-            # Success - break out of retry loop
-            break
-
-        if response is None:
-            raise LLMProviderError("OpenAI request failed after all retries")
+        # Single attempt: ResilientProvider owns retry policy and uses the
+        # status_code / retry_after reported here.
+        try:
+            response = self._client.chat.completions.create(**payload, timeout=timeout)
+        except openai.APITimeoutError as exc:
+            raise LLMTimeoutError(f"OpenAI request timed out after {timeout}s") from exc
+        except openai.APIConnectionError as exc:
+            raise LLMConnectionError(f"Could not connect to OpenAI at {self._base_url}") from exc
+        except openai.APIStatusError as exc:
+            response_obj = getattr(exc, "response", None)
+            status_code = getattr(response_obj, "status_code", None) or getattr(exc, "status_code", None)
+            if status_code is None:
+                raise LLMProviderError(f"OpenAI request failed: {type(exc).__name__}") from exc
+            headers = getattr(response_obj, "headers", None) or {}
+            raise LLMResponseError(
+                f"OpenAI returned HTTP {status_code}",
+                status_code=status_code,
+                retry_after=parse_retry_after(headers.get("retry-after")),
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise LLMResponseError("OpenAI returned a response that is not valid JSON") from exc
+        except ValidationError as exc:
+            raise LLMResponseError(f"OpenAI response validation failed: {exc}") from exc
+        except openai.APIError as exc:
+            raise LLMProviderError(f"OpenAI request failed: {type(exc).__name__}") from exc
 
         # Validate response structure
         if not isinstance(response.choices, list) or not response.choices:

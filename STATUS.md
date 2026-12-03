@@ -258,83 +258,64 @@ Opportunity Score = Weighted Score × 20  (range 20-100)
 
 ---
 
-### 9. Opportunity Brief Generation — **DESIGN COMPLETE**
-**PRD Section:** Feature 6 (lines 516-543)  
+### 9. Opportunity Brief Generation — **DONE (lean MVP)**
+**PRD Section:** Feature 6 (lines 516-543)
 **Implementation:**
-- `specs/008-brief-generation/spec.md` — Complete feature specification
-- `specs/008-brief-generation/plan.md` — Implementation plan with tech stack
-- `specs/008-brief-generation/research.md` — Research findings on LLM prompting, evidence traceability, provider integration
-- `specs/008-brief-generation/data-model.md` — Complete data model (7 entities)
-- `specs/008-brief-generation/contracts/brief_service.py` — Service contracts (7 interfaces)
-- `specs/008-brief-generation/quickstart.md` — 6 validation scenarios
-- `specs/008-brief-generation/tasks.md` — 105 tasks across 10 phases
-- **Database:** `briefs` table with all 10 sections in `schema.sql` (version_history migration needed)
-- **Config:** `opportunity_brief_sections` and `evidence_guardrails` in `saas.yaml`
+- `src/productsignal/briefs/` — models, prompting, repository, service
+- `src/productsignal/app/pages/5_Opportunity_Briefs.py` — ranked opportunities, score breakdown, brief generate/review/edit/approve
+- `src/productsignal/evidence/` — shared citation parsing, verbatim quote verification, sentence-level claim checks, review workflow
+- **Database:** existing `briefs` table + `version_history`, `generation_metadata` columns (migration)
 
-**Implementation Ready:**
-- ✅ Complete specification with 3 user stories (2 P1, 1 P2)
-- ✅ 22 functional requirements (FR-001 to FR-022)
-- ✅ 6 success criteria with measurable outcomes
-- ✅ 7 data entities with full validation rules
-- ✅ 7 service contracts (Engine, Repository, Service, Validation, Exporter, UI, LLM)
-- ✅ 105 implementation tasks across 10 phases
-- ✅ 6 quickstart validation scenarios
-- ✅ Constitutional compliance verified
+**Requirements Met:**
+- ✅ Brief generated from a selected scored opportunity / cluster (10 PRD sections)
+- ✅ `frequency_and_severity` and `affected_segments` computed deterministically from cluster data (no LLM)
+- ✅ Inline citations `[FEEDBACK_ID: <id>: "verbatim quote"]` verified against the cluster's feedback; fabricated or paraphrased quotes flagged
+- ✅ Facts vs assumptions: every sentence in factual sections must cite feedback or be labelled `[ASSUMPTION]`
+- ✅ Review workflow draft ⇄ reviewed → approved → archived; approval blocked until evidence checks pass; edits recorded in version history
+- ✅ Score breakdown UI (rationale + missing information) — closes MVP DoD item 10
 
-**Ready for Implementation:** `/speckit.tasks` executed, `tasks.md` generated
+**Not done (from specs/008 tasks.md):** brief export, notifications, per-section regeneration.
 
 ---
 
 ## P1 Features (Enhancements)
 
-### 10. Experiment Hypothesis Generation — **IN PROGRESS (Core Backend Complete)**
-**PRD Section:** Feature 7 (lines 545-569)  
+### 10. Experiment Hypothesis Generation — **DONE (MVP)**
+**PRD Section:** Feature 7 (lines 545-569)
 **Implementation:**
-- `src/productsignal/experiments/` — Complete backend package:
-  - `models.py` — Pydantic models for Experiment, ExperimentComponent, EvidenceReference, ValidationResult, ExperimentGenerationRequest, VersionSnapshot, error types
-  - `engine.py` — ExperimentEngine with provider-specific structured output (Gemini, Anthropic, OpenAI), retry logic, JSON parsing
-  - `validation.py` — ValidationPipeline with evidence traceability, guardrails enforcement, citation extraction
-  - `repository.py` — ExperimentRepository with CRUD, status workflow, version history, evidence retrieval
-  - `service.py` — ExperimentService orchestrating generation, validation, status workflow, version history
-  - `prompting.py` — Structured prompt construction with 7 components, inline citations, few-shot examples
-  - `export.py` — Export module (P1, Markdown/PDF/HTML)
-  - `models.py` — Complete Pydantic models with validation
-- **Database:** `experiments` table in `schema.sql` with version_history, opportunity_brief_id columns (migration implemented)
-- **Config:** `experiment_hypothesis_template` and `evidence_guardrails` in `saas.yaml`
-- **Tests:** `tests/unit/experiments/` directory structure created
+- `src/productsignal/experiments/` — rewritten 2026-12-02. The previous backend was non-functional (ValidationPipeline() raised NameError, repository.create() stored hardcoded blanks, columns/table names did not match the schema, models defined 3-4 times).
+- `src/productsignal/app/pages/6_Experiment_Hypothesis.py`
+- **Database:** `experiments` table rebuilt to the spec 009 shape (pre-existing rows, if any, preserved in `experiments_legacy`); adds `actual_results`, `generation_metadata`
 
-**Completed (Core Backend - US1 MVP):**
-- ✅ Data models (Experiment, ExperimentComponent, EvidenceReference, ValidationResult, ExperimentGenerationRequest, VersionSnapshot, ExperimentGenerationRequest, error types)
-- ✅ ExperimentEngine with provider-specific structured output (OpenAI JSON schema, Anthropic tool use, Gemini response_mime_type)
-- ✅ ValidationPipeline with evidence traceability, guardrails enforcement, citation extraction
-- ✅ ExperimentRepository with CRUD, status workflow, version history, evidence retrieval
-- ✅ ExperimentService orchestrating generation, validation, status workflow, version history
-- ✅ Prompting with 7 components, inline citations `[FEEDBACK_ID: "verbatim quote"]`, few-shot examples
-- ✅ Database migrations for version_history and opportunity_brief_id columns
-- ✅ Experiment hypothesis template and evidence guardrails in saas.yaml
-- ✅ All 516 existing tests pass
+**Requirements Met:**
+- ✅ FR-001/016: generated only from an approved brief
+- ✅ FR-002: all 7 components; FR-003..006: verified verbatim citations in problem/hypothesis
+- ✅ FR-007/024: suggested design, user-defined edits and actual results labelled distinctly (UI + export)
+- ✅ FR-008..010: review workflow, editing, version history; FR-018/019: approval blocked by evidence issues
+- ✅ FR-023: record actual measured results after approval
+- ✅ FR-021 (partial): Markdown export
 
-**In Progress (US2, US3, UI, Export):**
-- 🔄 US2: Review/Approve workflow (status transitions, version history) - partially implemented
-- 🔄 US3: Evidence traceability (citation extraction, evidence panel data) - partially implemented
-- ⏳ Phase 6: Streamlit UI page (generation, review, evidence panel)
-- ⏳ Phase 7: Export module (Markdown/PDF/HTML)
-- ⏳ Edge case handling, unit/integration tests, polish
-
-**Ready for:** UI integration and end-to-end testing
+**Not done:** PDF/HTML export (no PDF library installed), status-change notifications (FR-022), unmeasurable-metric detection.
 
 ---
 
-### 11. Editable PRD Generation — **NOT STARTED**
-**PRD Section:** Feature 8 (lines 571-592)  
+### 11. Editable PRD Generation — **DONE (MVP)**
+**PRD Section:** Feature 8 (lines 571-592), core journey steps 16-17, §14 "PRD editing effort"
 **Implementation:**
-- **Database only:** `prds` table in `schema.sql`
+- `src/productsignal/prds/` — models, prompting, repository, service, Markdown export
+- `src/productsignal/app/pages/7_PRD_Editor.py` — generate, edit every section, review/approve, export
+- **Database:** `prds` table rebuilt (now linked to `opportunity_brief_id`; `experiment_id` optional, ON DELETE SET NULL; review statuses; evidence/version/metadata columns). Pre-existing rows, if any, preserved in `prds_legacy`.
 
-**Missing:**
-- ❌ No PRD generation module
-- ❌ No LLM prompt for PRD generation
-- ❌ No editable PRD UI
-- ❌ No export capability
+**Requirements Met:**
+- ✅ All 10 PRD sections generated; every section editable with version history
+- ✅ Uses the saved product context (Product context section built deterministically from the product record) and an approved opportunity brief (generation refused otherwise)
+- ✅ Optional link to an approved experiment hypothesis whose metrics inform success metrics
+- ✅ Problem statement claims cite feedback verbatim; unknowns go to open questions
+- ✅ Review workflow; approval blocked by evidence issues
+- ✅ Editing effort metric (sections edited, edit events, % of draft changed)
+- ✅ Markdown export
+
+**Not done:** PDF/HTML export (Feature 12), PRD-specific notifications.
 
 ---
 
@@ -450,10 +431,10 @@ Opportunity Score = Weighted Score × 20  (range 20-100)
 | 7. Group into problem clusters | ✅ | clustering/service.py + UI |
 | 8. Inspect supporting evidence | ✅ | Problem Clustering page |
 | 9. Rank opportunities (deterministic) | ✅ | scoring/engine.py + service |
-| 10. Inspect score components | ⚠️ | No dedicated UI yet (repository API ready) |
-| 11. Generate opportunity brief | 🔄 **Design Complete** | specs/008-brief-generation/ (spec, plan, tasks, contracts, data-model) |
-| 12. Generate experiment hypothesis | 🔄 **Core Backend Complete** | specs/009-experiment-hypothesis/ (spec, plan, tasks, contracts, data-model, models, engine, validation, repo, service) |
-| 12. Demonstrate complete workflow | ⚠️ | Works through scoring; briefs/hypothesis implementation pending |
+| 10. Inspect score components | ✅ | 5_Opportunity_Briefs.py score breakdown |
+| 11. Generate opportunity brief | ✅ | briefs/ + 5_Opportunity_Briefs.py |
+| 12. Generate experiment hypothesis | ✅ | experiments/ + 6_Experiment_Hypothesis.py |
+| 12. Demonstrate complete workflow | ✅ | Ingestion → classification → clustering → scoring → brief → hypothesis (tests/integration/test_hypothesis_flow.py) |
 | 13. Document evaluation/limitations | ⚠️ | Partial in dataset info |
 
 **MVP Completion: ~90%** (Core foundation + ingestion + classification + clustering + scoring + hypothesis backend done; briefs/hypothesis UI + export pending)
@@ -472,7 +453,6 @@ Opportunity Score = Weighted Score × 20  (range 20-100)
 
 ### P1 Features
 2. **Implement Opportunity Brief Generator** — Execute `specs/008-brief-generation/tasks.md` (105 tasks, 10 phases)
-3. **PRD Generator** — Template-based + editable UI (Feature 8)
 4. **Report Export** — Markdown/PDF export (Feature 12)
 
 ### Polish
@@ -491,8 +471,9 @@ src/productsignal/
 │   └── pages/
 │       ├── 2_Feedback_Ingestion.py      # CSV upload/preview/import
 │       ├── 3_AI_Classification.py       # Batched classification with recommendations
-│       ├── 3_Problem_Clustering.py      # Clustering UI with merge/split/move
-│       └── 5_Experiment_Hypothesis.py   # Experiment hypothesis generation/review
+│       ├── 4_Problem_Clustering.py      # Clustering UI with merge/split/move
+│       ├── 5_Opportunity_Briefs.py      # Ranked opportunities, score breakdown, briefs
+│       └── 6_Experiment_Hypothesis.py   # Experiment hypothesis generation/review
 ├── classification/
 │   ├── service.py                       # Single + batched classification pipeline
 │   ├── prompting.py                     # Vibe-driven prompt building

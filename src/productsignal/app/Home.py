@@ -256,7 +256,9 @@ def render_home_page():
             st.page_link("pages/2_Feedback_Ingestion.py", label="📥 Upload Feedback", use_container_width=True)
             st.page_link("pages/3_AI_Classification.py", label="🤖 AI Classification", use_container_width=True)
             st.page_link("pages/4_Problem_Clustering.py", label="🔍 Explore Problems", use_container_width=True)
-            st.button("📈 View Opportunities", disabled=True, use_container_width=True, help="Phase 2: Opportunity Scoring")
+            st.page_link("pages/5_Opportunity_Briefs.py", label="📈 Opportunities & Briefs", use_container_width=True)
+            st.page_link("pages/6_Experiment_Hypothesis.py", label="🧪 Experiment Hypotheses", use_container_width=True)
+            st.page_link("pages/7_PRD_Editor.py", label="📝 PRD Editor", use_container_width=True)
 
     st.divider()
 
